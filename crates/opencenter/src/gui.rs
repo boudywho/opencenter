@@ -116,10 +116,17 @@ struct App {
     confirm_gpu: bool,
     show_probe: bool,
     probe_text: String,
+    prereq_text: Option<String>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> App {
+        crate::diaglog::log(format!(
+            "start {} pid={} args={:?}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            std::env::args().skip(1).collect::<Vec<_>>()
+        ));
         tray::spawn();
 
         // Slightly larger default font in a hardware panel is easier to read at a glance.
@@ -168,8 +175,14 @@ impl App {
             confirm_gpu: false,
             show_probe: false,
             probe_text: String::new(),
+            prereq_text: None,
             settings,
         };
+        crate::diaglog::log(format!(
+            "elevated={} transport={}",
+            app.elevation.elevated,
+            app.kind.label()
+        ));
         app.refresh(0.0);
         app.autostart = app.read_autostart();
         app
@@ -299,6 +312,10 @@ impl App {
     fn report(&mut self, r: Result<WriteReport, Error>) {
         match r {
             Ok(rep) => {
+                crate::diaglog::log(format!(
+                    "write applied={} verified={:?} {}",
+                    rep.applied, rep.verified, rep.detail
+                ));
                 let text = format!(
                     "{}: {}{}",
                     if rep.applied { "applied" } else { "dry-run" },
@@ -337,7 +354,8 @@ impl App {
             }
         ));
 
-        text.push_str("connection attempts\n-------------------\n");
+        text.push_str(&msi_hw::prereq::render_text(&msi_hw::prereq::check()));
+        text.push_str("\nconnection attempts\n-------------------\n");
         for a in &self.attempts {
             text.push_str(&format!("- {a}\n"));
         }
@@ -356,6 +374,13 @@ impl App {
 
         text.push_str("\n");
         text.push_str(&msi_hw::diag::render_text(&msi_hw::diag::inventory()));
+
+        text.push_str("\nrecent events\n------------\n");
+        for line in crate::diaglog::tail(200) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+
         self.probe_text = text;
         self.show_probe = true;
     }
@@ -617,6 +642,16 @@ impl eframe::App for App {
                     });
                     if ui.button("Copy to clipboard").clicked() {
                         ui.output_mut(|o| o.copied_text = self.probe_text.clone());
+                    }
+                    if ui.button("Save diagnostics file…").clicked() {
+                        match crate::diaglog::export(&self.probe_text) {
+                            Ok(path) => {
+                                self.message =
+                                    format!("diagnostics written to {}", path.display());
+                                self.last_message_at = self.started;
+                            }
+                            Err(e) => self.error = Some(format!("export failed: {e}")),
+                        }
                     }
                 });
             if !open {
@@ -1252,6 +1287,37 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.button("Show diagnostics").clicked() {
                         self.show_diagnostics();
+                    }
+                    if ui.button("Check prerequisites").clicked() {
+                        let r = msi_hw::prereq::check();
+                        crate::diaglog::log(format!(
+                            "prereq: healthy={} problems={}",
+                            r.is_healthy(),
+                            r.problems.len()
+                        ));
+                        self.prereq_text = Some(msi_hw::prereq::render_text(&r));
+                        self.probe_text = self.prereq_text.clone().unwrap_or_default();
+                        self.show_probe = true;
+                    }
+                    if ui.button("Repair").clicked() {
+                        let r = msi_hw::prereq::check();
+                        let outcomes = msi_hw::prereq::repair(&r);
+                        let mut summary = String::new();
+                        for o in &outcomes {
+                            crate::diaglog::log(format!(
+                                "repair {}: ok={} {}",
+                                o.id, o.ok, o.detail
+                            ));
+                            summary.push_str(&format!(
+                                "{}: {}\n",
+                                if o.ok { "fixed" } else { "failed" },
+                                o.detail
+                            ));
+                        }
+                        if summary.is_empty() {
+                            summary = "nothing to repair — every check that can be fixed already passes".into();
+                        }
+                        self.notify(summary);
                     }
                     if ui.button("Dump raw ACPI blocks").clicked() {
                         let lines = self.hw.probe();

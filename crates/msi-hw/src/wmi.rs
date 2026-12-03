@@ -33,7 +33,7 @@ use core::mem::ManuallyDrop;
 use windows::core::{BSTR, ComInterface, PCWSTR};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CLSCTX_INPROC_SERVER,
     SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
@@ -96,31 +96,12 @@ fn varenum_or(a: VARENUM, b: VARENUM) -> VARENUM {
 // COM apartment
 // ---------------------------------------------------------------------------
 
-/// Owns the COM apartment for the thread that built the connection.
-struct Com;
-
-impl Com {
-    #[allow(unsafe_code)]
-    fn init() -> core::result::Result<Com, WmiError> {
-        // SAFETY: standard CoInitializeEx/CoUninitialize pairing; the guard is the
-        // only owner and uninitialises in Drop.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .map_err(|e| wmi_err(WmiStep::CoInitialize, "CoInitializeEx(COINIT_MULTITHREADED)", &e))?;
-        Ok(Com)
-    }
-}
-
-impl Drop for Com {
-    /// # Safety
-    ///
-    /// Pairs with the successful `CoInitializeEx` in [`Com::init`]; never runs for a
-    /// guard that was not constructed.
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: balanced with CoInitializeEx in `init` (see above).
-        unsafe { CoUninitialize() };
-    }
-}
+/// COM apartment for the thread that built this connection.
+///
+/// Delegates to [`crate::com`], which accepts an apartment the host already chose (a GUI
+/// process is normally an STA before we run) instead of failing with
+/// `RPC_E_CHANGED_MODE`. See that module for why this is not an error.
+type Com = crate::com::ComGuard;
 
 // ---------------------------------------------------------------------------
 // Session: locator + namespace
@@ -142,7 +123,10 @@ impl Session {
     /// Every failure is attributed to the step that produced it.
     #[allow(unsafe_code)]
     pub(crate) fn open(namespace: &str) -> core::result::Result<Session, WmiError> {
-        let com = Com::init()?;
+        // An apartment the host already chose (a GUI thread is usually STA) is fine:
+        // `crate::com` only reports a genuinely unusable COM runtime.
+        let com = Com::new()
+            .map_err(|hr| WmiError::new(WmiStep::CoInitialize, hr as u32, "CoInitializeEx"))?;
 
         // SAFETY: `WbemLocator` is the registered CLSID for the WMI locator.
         let locator: IWbemLocator =

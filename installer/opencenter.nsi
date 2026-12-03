@@ -1,5 +1,5 @@
 ;==============================================================================
-;  OpenCenter 1.1.1 -- Windows installer
+;  OpenCenter 1.1.2 -- Windows installer
 ;------------------------------------------------------------------------------
 ;  NSIS 3.08 / Modern UI 2
 ;
@@ -20,7 +20,7 @@
 Unicode false
 
 !define PRODUCT_NAME      "OpenCenter"
-!define PRODUCT_VERSION   "1.1.1"
+!define PRODUCT_VERSION   "1.1.2"
 !define PRODUCT_PUBLISHER "boudywho"
 !define PRODUCT_EXE       "opencenter.exe"
 !define PRODUCT_COPYRIGHT "Copyright (C) 2026 boudywho"
@@ -50,7 +50,7 @@ ShowUninstDetails show
 ;------------------------------------------------------------------------------
 ; Version resource (installer and uninstaller)
 ;------------------------------------------------------------------------------
-VIProductVersion "1.1.1.0"
+VIProductVersion "1.1.2.0"
 VIAddVersionKey /LANG=1033 "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Setup - offline MSI hardware controls"

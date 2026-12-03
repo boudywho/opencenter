@@ -21,6 +21,7 @@
 
 pub mod autostart;
 pub mod battery;
+pub mod com;
 pub mod cpu;
 pub mod capability;
 pub mod diag;
@@ -30,6 +31,7 @@ pub mod gate;
 pub mod gpu;
 pub mod keyboard;
 pub mod power;
+pub mod prereq;
 pub mod profile;
 pub mod regs;
 pub mod telemetry;

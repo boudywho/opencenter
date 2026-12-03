@@ -2,6 +2,39 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.1.2 — 2026-12-03
+
+Makes the app work inside a GUI process, and adds local-only diagnostics.
+
+### Fixed
+
+* **"no ACPI interface" on machines that have one** — `COM initialisation failed
+  (0x80010106 COM apartment conflict)`. The transports demanded a multithreaded
+  apartment, but `winit`/`eframe` initialises COM as an **STA** (OLE drag-and-drop)
+  before the window's constructor runs, so every transport and the inventory failed on
+  the same conflict. COM is now initialised through `crates/msi-hw/src/com.rs`, which
+  accepts whatever apartment the host already chose (synchronous WMI calls are legal from
+  an STA), only uninitialises when it was the one that initialised, and reports the
+  apartment in diagnostics.
+* The error text for a genuine COM failure is unchanged; only a *conflict* is now
+  treated as success, and `RPC_E_CHANGED_MODE` can never again masquerade as "not
+  installed".
+
+### Added
+
+* **Prerequisite check and repair** (`msi-hw/src/prereq.rs`): WMI service state via SCM,
+  the `ACPI\PNP0C14` device nodes from the registry, elevation, and the real OS build
+  from `RtlGetVersion`. `Repair` may only start a stopped `Winmgmt` — it never installs,
+  downloads or writes the registry.
+* **Local diagnostics log** (`src/diaglog.rs`): append-only
+  `%LOCALAPPDATA%\OpenCenter\logs\opencenter.log` (1 MiB rotation), recording startup,
+  transport choice, every write with its verification result, repairs and failures.
+  No network code exists in the binary; nothing is uploaded. *Save diagnostics file…*
+  writes one plain-text bundle (prerequisites + connection attempts + WMI inventory +
+  log tail) the user can read and share.
+* Settings → Diagnostics gained **Check prerequisites**, **Repair**, **Show diagnostics**
+  and **Save diagnostics file…**.
+
 ## 1.1.1 — 2026-12-03
 
 Fixes a startup failure introduced in 1.1.0.

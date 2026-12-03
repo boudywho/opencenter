@@ -450,8 +450,7 @@ mod win {
     use crate::v1_map::Class;
     use windows::core::{BSTR, PCWSTR};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
+        CoCreateInstance, CLSCTX_INPROC_SERVER,
     };
     use windows::Win32::System::Variant::{
         VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_EMPTY, VT_I2,
@@ -474,24 +473,12 @@ mod win {
         Error::Wmi(format!("{what}: {e}"))
     }
 
-    /// Owns the COM apartment for the lifetime of the port.
-    struct Com;
-
-    impl Com {
-        fn init() -> Result<Com> {
-            // SAFETY: standard COM initialisation; balanced by CoUninitialize in Drop.
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-                .map_err(|e| wmi_err("CoInitializeEx", e))?;
-            Ok(Com)
-        }
-    }
-
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: paired with the successful CoInitializeEx in `init`.
-            unsafe { CoUninitialize() };
-        }
-    }
+    /// COM apartment for the lifetime of the port.
+    ///
+    /// Shared with the modern transport: it accepts an apartment the host already chose
+    /// (a GUI thread is normally STA before we run) instead of failing with
+    /// `RPC_E_CHANGED_MODE`. See `crate::com`.
+    type Com = crate::com::ComGuard;
 
     /// Live connection to `root\WMI`, able to query and update `MSI_*` instances.
     pub struct WinPort {
@@ -503,7 +490,9 @@ mod win {
         /// Connect to `root\WMI`. No class is opened here: the property classes are
         /// queried directly, exactly like `ManagementObjectSearcher` does.
         pub fn connect() -> Result<WinPort> {
-            let com = Com::init()?;
+            let com = Com::new().map_err(|hr| {
+                Error::Wmi(format!("CoInitializeEx: 0x{hr:08X}"))
+            })?;
             let locator: IWbemLocator = {
                 // SAFETY: WbemLocator is the registered CLSID for the WMI locator.
                 unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }

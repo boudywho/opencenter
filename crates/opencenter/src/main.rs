@@ -45,7 +45,10 @@ mod cli;
 
 // Cross-platform: only the process spawn is Windows-specific, the command lines are
 // pure and tested everywhere.
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
 mod task;
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+mod diaglog;
 
 #[cfg(all(windows, feature = "gui"))]
 mod gui;

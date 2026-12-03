@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Task name. Deliberately not under a vendor folder: it is ours, and easy to find.
+#[allow(dead_code)] // used by create_args/delete_args; kept public for callers
 pub const TASK_NAME: &str = "OpenCenter";
 
 /// Argument passed when Windows starts the app: straight to the tray.

@@ -15,6 +15,7 @@
 //! handshake), then fall back to legacy, and report *both* failures when neither works
 //! so the window can show something actionable instead of "not reachable".
 
+use crate::diaglog;
 use msi_hw::gate::Mode;
 use msi_hw::{diag, v1, wmi, Abi, EcBus, Error, Hardware};
 
@@ -70,6 +71,11 @@ pub fn open() -> Opened {
                 abi.major(),
                 bus.instance_path()
             ));
+            diaglog::log(format!(
+                "transport=acpi abi={} instance={}",
+                abi.major(),
+                bus.instance_path()
+            ));
             return Opened {
                 hardware: Hardware::new(Box::new(bus), Mode::DryRun),
                 kind: Kind::Acpi(abi),
@@ -77,7 +83,11 @@ pub fn open() -> Opened {
                 error: None,
             };
         }
-        Err(e) => attempts.push(format!("MSI_ACPI: {}", e.detail())),
+        Err(e) => {
+            let line = format!("MSI_ACPI: {}", e.detail());
+            diaglog::log(format!("transport=acpi failed: {}", e.detail()));
+            attempts.push(line)
+        }
     }
 
     // 2. Legacy property interface.
@@ -85,6 +95,7 @@ pub fn open() -> Opened {
         match v1::V1Wmi::connect() {
             Ok(bus) => {
                 let probe = v1::probe();
+                diaglog::log(format!("transport=legacy {}", probe.summary()));
                 attempts.push(format!(
                     "legacy classes: connected ({})",
                     probe.summary()
@@ -96,9 +107,13 @@ pub fn open() -> Opened {
                     error: None,
                 };
             }
-            Err(e) => attempts.push(format!("legacy classes: {e}")),
+            Err(e) => {
+                diaglog::log(format!("transport=legacy failed: {e}"));
+                attempts.push(format!("legacy classes: {e}"))
+            }
         }
     } else {
+        diaglog::log("transport=legacy unavailable: no MSI_AP instances");
         attempts.push("legacy classes: no MSI_AP instances answered".to_string());
     }
 
@@ -110,6 +125,7 @@ pub fn open() -> Opened {
         }
     }
     inv.note("no transport could be opened");
+    diaglog::log("transport=none: neither interface answered");
     Opened {
         hardware: Hardware::new(
             Box::new(msi_hw::Unavailable::new(
