@@ -1,2 +1,3 @@
-afbf8d8cf8f64ee930ee9b76748d48ba9fe2af42825fc992c500c69dd5d63454  dist/OpenCenter-1.0.0-setup.exe
-7cd365b7bb3cfe9c7a4e0776de9c2d2ddca87e73361ebc98368df09a8781f8b7  dist/opencenter.exe
+1f7338e3fada36c143274b229fbf9aaeb504dca77f61282745e50cbe5b514764  dist/opencenter.exe
+7c3800163079efce96ff19ac75101264c044275906dc3499f4fc52be748fc5e5  dist/opencenter-cli.exe
+72f1fed34a289a683ff9cd92e57bc24ddb88c0eaf887b4950ab1281f4fc14c7b  dist/OpenCenter-1.1.0-setup.exe
