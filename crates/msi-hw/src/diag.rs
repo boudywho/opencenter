@@ -191,16 +191,16 @@ pub fn hint(step: WmiStep, code: u32) -> Option<&'static str> {
     }
     match (step, code) {
         (WmiStep::ClassLookup, WBEM_E_INVALID_CLASS | WBEM_E_NOT_FOUND) => {
-            Some("the MSI ACPI WMI provider is not installed on this machine")
+            Some("WMI could not find the requested class in this namespace")
         }
         (WmiStep::ClassLookup, WBEM_E_PROVIDER_NOT_FOUND) => {
             Some("the MSI ACPI WMI provider is registered but did not load")
         }
         (WmiStep::InstanceQuery, WBEM_E_NOT_FOUND) => {
-            Some("MSI_ACPI is registered but exposes no instances")
+            Some("WMI could not find the requested object")
         }
         (WmiStep::InstanceQuery, WBEM_E_INVALID_CLASS) => {
-            Some("MSI_ACPI vanished between the class lookup and the query")
+            Some("the requested WMI class is not visible in this namespace")
         }
         (WmiStep::Handshake, WBEM_E_INVALID_METHOD | WBEM_E_NOT_SUPPORTED) => {
             Some("Get_WMI is missing — the firmware ABI is older than 2")
@@ -398,7 +398,7 @@ pub const PROBE_CLASSES: [&str; 7] = [
 pub struct ClassInfo {
     /// WMI class name, e.g. `MSI_ACPI`.
     pub name: String,
-    /// Instances the class enumerated (0 also when the query was denied — see the notes).
+    /// Instances returned by the query. Failed queries are listed separately in the notes.
     pub instances: usize,
     /// `__PATH` of the first instance, when one came back.
     pub sample_path: Option<String>,
@@ -585,6 +585,7 @@ mod imp {
 
     use super::{
         is_msi_class, plan_class_list, ClassInfo, WmiError, WmiInventory, WmiStep, PROBE_CLASSES,
+        WBEM_E_INVALID_CLASS,
     };
     use crate::regs::WMI_NAMESPACE;
     use crate::transport::EcBus;
@@ -662,16 +663,21 @@ mod imp {
         }
 
         // 3. Count instances for the probes and for everything enumeration found.
+        let mut absent = Vec::new();
         for name in plan_class_list(&enumerated) {
             match session.instance_scan(&name, INSTANCE_TIMEOUT_MS, MAX_INSTANCES) {
                 Ok((instances, sample)) => {
                     inv.classes.push(ClassInfo::new(name, instances, sample));
                 }
-                Err(e) => {
-                    inv.classes.push(ClassInfo::new(name.clone(), 0, None));
-                    inv.note(format!("{name}: {}", describe(&e)));
-                }
+                Err(e) if e.code == WBEM_E_INVALID_CLASS => absent.push(name),
+                Err(e) => inv.note(format!("{name}: {}", describe(&e))),
             }
+        }
+        if !absent.is_empty() {
+            inv.note(format!(
+                "classes not visible in {WMI_NAMESPACE} (0x{WBEM_E_INVALID_CLASS:08X} invalid class): {}",
+                absent.join(", ")
+            ));
         }
 
         // 4. The chosen instance path, without needing elevation.
@@ -695,17 +701,14 @@ mod imp {
             Err(e) => inv.note(format!("handshake: {}", describe(&e))),
         }
 
-        // 6. Point the reader at the vendor list when a probe was never registered.
-        let missing: Vec<&str> = PROBE_CLASSES
+        // 6. Zero instances is a successful query, distinct from a missing class.
+        let empty: Vec<&str> = PROBE_CLASSES
             .iter()
             .copied()
-            .filter(|p| inv.class(p).map_or(true, |c| c.instances == 0))
+            .filter(|p| inv.class(p).is_some_and(|c| c.instances == 0))
             .collect();
-        if !missing.is_empty() {
-            inv.note(format!(
-                "no instances for: {} (the model may not expose them, or the read was denied — see above)",
-                missing.join(", ")
-            ));
+        if !empty.is_empty() {
+            inv.note(format!("classes present with no instances: {}", empty.join(", ")));
         }
 
         inv
@@ -799,11 +802,11 @@ mod tests {
         assert_ne!(handshake, class);
         assert_eq!(
             hint(WmiStep::ClassLookup, WBEM_E_INVALID_CLASS),
-            Some("the MSI ACPI WMI provider is not installed on this machine")
+            Some("WMI could not find the requested class in this namespace")
         );
         assert_eq!(
             hint(WmiStep::InstanceQuery, WBEM_E_NOT_FOUND),
-            Some("MSI_ACPI is registered but exposes no instances")
+            Some("WMI could not find the requested object")
         );
         assert_eq!(hint(WmiStep::CoInitialize, 0x1234_5678), None);
     }
@@ -816,7 +819,17 @@ mod tests {
         assert!(denied.is_access_denied() && !missing.is_access_denied());
         assert!(denied.to_string().contains("administrator"));
         assert!(missing.to_string().contains("invalid class"));
-        assert!(missing.to_string().contains("not installed"));
+        assert!(missing.to_string().contains("could not find the requested class"));
+    }
+
+    #[test]
+    fn invalid_class_during_inventory_does_not_imply_a_prior_lookup() {
+        let error = WmiError::new(WmiStep::InstanceQuery, WBEM_E_INVALID_CLASS,
+            "IEnumWbemClassObject::Next(ExecQuery(SELECT * FROM MSI_AP))");
+        let detail = error.detail();
+        assert!(detail.contains("the requested WMI class is not visible in this namespace"));
+        assert!(detail.contains("SELECT * FROM MSI_AP"));
+        assert!(!detail.contains("MSI_ACPI"));
     }
 
     #[test]

@@ -137,8 +137,8 @@ pub fn open() -> Opened {
         kind: Kind::Unavailable,
         attempts,
         error: Some(
-            "Neither MSI_ACPI nor the legacy MSI_* property classes responded. \
-             Run as administrator and open Diagnostics for the full inventory."
+            "Neither MSI hardware interface responded. Open Diagnostics to see whether \
+             the required WMI classes are missing or could not be queried."
                 .to_string(),
         ),
     }

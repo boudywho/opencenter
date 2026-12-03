@@ -72,7 +72,12 @@ inventory of every `MSI_*` class in `root\WMI` with its instance count. Typical 
 | `class lookup failed (0x80041010 invalid class)` | this firmware has no `MSI_ACPI`; the legacy probe takes over |
 | `instance query failed (0x80041002)` | the class exists but exposes no instances |
 | `namespace connection failed (0x8004100E)` | the WMI service itself is unhealthy |
-| `no ACPI interface` | neither transport answered — the machine is not an MSI notebook, or WMI is disabled |
+| `no ACPI interface` | neither transport answered; the diagnostics distinguish missing MSI classes from WMI connection or query failures |
+
+A running WMI service and a `PNP0C14` device only confirm that the Windows ACPI
+WMI mapper is present. If `root\WMI` opens but Windows reports `MSI_ACPI` and
+`MSI_AP` as missing or invalid classes, OpenCenter cannot use either supported
+hardware interface on that firmware setup.
 
 No MSI service is required. The WMI classes come from the firmware (ACPI `PNP0C14`),
 not from MSI's services; MSI's services are only a broker so *their* UI can run

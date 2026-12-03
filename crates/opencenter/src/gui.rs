@@ -398,6 +398,7 @@ impl App {
         ));
 
         text.push_str(&msi_hw::prereq::render_text(&msi_hw::prereq::check()));
+        text.push_str("This checks Windows prerequisites. The inventory below checks MSI hardware support.\n");
         text.push_str("\nconnection attempts\n-------------------\n");
         for a in &self.attempts {
             text.push_str(&format!("- {a}\n"));
