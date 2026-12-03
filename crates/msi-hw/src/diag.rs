@@ -176,17 +176,15 @@ pub fn is_access_denied(code: u32) -> bool {
 
 /// What to suggest for `code` **at** `step`.
 ///
-/// The step matters: a denied class *read* is a different problem from a denied
-/// method *call*, and only the latter is the classic "ACPI WMI needs administrator".
+/// A denied WMI operation does not establish whether the caller is elevated.
 pub fn hint(step: WmiStep, code: u32) -> Option<&'static str> {
     if is_access_denied(code) {
         return Some(match step {
-            WmiStep::Handshake | WmiStep::Invoke => "ACPI WMI method calls need administrator",
-            WmiStep::InstanceQuery => "reading ACPI WMI instances needs administrator",
-            WmiStep::ClassLookup => "reading the ACPI WMI schema needs administrator",
-            WmiStep::CoInitialize | WmiStep::Locator | WmiStep::ConnectServer => {
-                "run OpenCenter as administrator"
-            }
+            WmiStep::Handshake | WmiStep::Invoke => "WMI denied the ACPI method call",
+            WmiStep::InstanceQuery => "WMI denied access to live instances",
+            WmiStep::ClassLookup => "WMI denied access to the class definition",
+            WmiStep::ProxySecurity => "COM rejected the WMI proxy security settings",
+            WmiStep::CoInitialize | WmiStep::Locator | WmiStep::ConnectServer => "Windows denied the WMI connection",
         });
     }
     match (step, code) {
@@ -232,6 +230,8 @@ pub enum WmiStep {
     Locator,
     /// `IWbemLocator::ConnectServer("root\\WMI")`.
     ConnectServer,
+    /// Applying caller authentication and impersonation to a local COM proxy.
+    ProxySecurity,
     /// `GetObject` for the class (or for `Package_32` / `Package_64`).
     ClassLookup,
     /// `SELECT * FROM MSI_ACPI` — instance discovery.
@@ -244,10 +244,11 @@ pub enum WmiStep {
 
 impl WmiStep {
     /// Every step, in connection order.
-    pub const ALL: [WmiStep; 7] = [
+    pub const ALL: [WmiStep; 8] = [
         WmiStep::CoInitialize,
         WmiStep::Locator,
         WmiStep::ConnectServer,
+        WmiStep::ProxySecurity,
         WmiStep::ClassLookup,
         WmiStep::InstanceQuery,
         WmiStep::Handshake,
@@ -260,6 +261,7 @@ impl WmiStep {
             WmiStep::CoInitialize => "CoInitialize",
             WmiStep::Locator => "Locator",
             WmiStep::ConnectServer => "ConnectServer",
+            WmiStep::ProxySecurity => "ProxySecurity",
             WmiStep::ClassLookup => "ClassLookup",
             WmiStep::InstanceQuery => "InstanceQuery",
             WmiStep::Handshake => "Handshake",
@@ -275,6 +277,7 @@ impl fmt::Display for WmiStep {
             WmiStep::CoInitialize => "COM initialisation",
             WmiStep::Locator => "WMI locator creation",
             WmiStep::ConnectServer => "namespace connection",
+            WmiStep::ProxySecurity => "WMI proxy security",
             WmiStep::ClassLookup => "class lookup",
             WmiStep::InstanceQuery => "instance query",
             WmiStep::Handshake => "handshake",
@@ -289,8 +292,8 @@ impl fmt::Display for WmiStep {
 
 /// A diagnosable transport failure: which step, which code, which WMI operation.
 ///
-/// Rendered as `handshake failed (0x80070005 access denied) — ACPI WMI method calls
-/// need administrator`. The operation name is kept out of [`fmt::Display`] so the
+/// Rendered as `handshake failed (0x80070005 access denied) — WMI denied the ACPI
+/// method call`. The operation name is kept out of [`fmt::Display`] so the
 /// one-line form stays stable, and is included by [`WmiError::detail`] and by the
 /// [`crate::error::Error`] conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -774,7 +777,7 @@ mod tests {
         let e = WmiError::new(WmiStep::Handshake, E_ACCESSDENIED, "ExecMethod Get_WMI");
         assert_eq!(
             e.to_string(),
-            "handshake failed (0x80070005 access denied) — ACPI WMI method calls need administrator"
+            "handshake failed (0x80070005 access denied) — WMI denied the ACPI method call"
         );
     }
 
@@ -785,10 +788,10 @@ mod tests {
         assert!(a.is_access_denied() && b.is_access_denied());
         assert!(a
             .to_string()
-            .contains("access denied) — ACPI WMI method calls need administrator"));
+            .contains("access denied) — WMI denied the ACPI method call"));
         assert!(b
             .to_string()
-            .contains("access denied) — ACPI WMI method calls need administrator"));
+            .contains("access denied) — WMI denied the ACPI method call"));
         // The codes stay distinguishable — that is the point of the hex prefix.
         assert!(a.to_string().contains("0x80070005"));
         assert!(b.to_string().contains("0x80041003"));
@@ -798,7 +801,7 @@ mod tests {
     fn hints_are_step_specific() {
         let handshake = hint(WmiStep::Handshake, E_ACCESSDENIED).unwrap();
         let class = hint(WmiStep::ClassLookup, E_ACCESSDENIED).unwrap();
-        assert_eq!(handshake, "ACPI WMI method calls need administrator");
+        assert_eq!(handshake, "WMI denied the ACPI method call");
         assert_ne!(handshake, class);
         assert_eq!(
             hint(WmiStep::ClassLookup, WBEM_E_INVALID_CLASS),
@@ -817,7 +820,7 @@ mod tests {
         let denied = WmiError::new(WmiStep::Handshake, E_ACCESSDENIED, "ExecMethod Get_WMI");
         let missing = WmiError::new(WmiStep::ClassLookup, WBEM_E_INVALID_CLASS, "GetObject(MSI_ACPI)");
         assert!(denied.is_access_denied() && !missing.is_access_denied());
-        assert!(denied.to_string().contains("administrator"));
+        assert!(!denied.to_string().contains("administrator"));
         assert!(missing.to_string().contains("invalid class"));
         assert!(missing.to_string().contains("could not find the requested class"));
     }
@@ -844,7 +847,7 @@ mod tests {
 
     #[test]
     fn every_step_has_a_stable_token_and_phrase() {
-        assert_eq!(WmiStep::ALL.len(), 7);
+        assert_eq!(WmiStep::ALL.len(), 8);
         for step in WmiStep::ALL {
             assert!(!step.token().is_empty());
             assert!(!step.to_string().is_empty());
@@ -982,7 +985,7 @@ mod tests {
         ));
         let text = render_text(&inv);
         assert!(text.contains("0x80041003 access denied"));
-        assert!(text.contains("reading ACPI WMI instances needs administrator"));
+        assert!(text.contains("WMI denied access to live instances"));
         assert!(text.contains("ExecQuery(SELECT * FROM MSI_ACPI)"));
         // Multi-line details are indented, never unaligned.
         assert!(text.contains("\n  * MSI_ACPI: instance query failed"));
@@ -1040,7 +1043,7 @@ mod example {
             notes: vec![
                 "enumeration: SELECT * FROM meta_class -> 511 classes, 9 with the MSI_ prefix"
                     .to_string(),
-                "handshake: handshake failed (0x80070005 access denied) — ACPI WMI method calls need administrator [ExecMethod Get_WMI]".to_string(),
+                "handshake: handshake failed (0x80070005 access denied) — WMI denied the ACPI method call [ExecMethod Get_WMI]".to_string(),
                 "MSI_VGA: instance query failed (0x80041010 invalid class) — the provider did not register this class [ExecQuery(SELECT * FROM MSI_VGA)]".to_string(),
                 "control: root\\CIMV2 opened, so the WMI service itself answers".to_string(),
             ],
@@ -1065,7 +1068,7 @@ mod example {
             "\n",
             "notes (4)\n",
             "  * enumeration: SELECT * FROM meta_class -> 511 classes, 9 with the MSI_ prefix\n",
-            "  * handshake: handshake failed (0x80070005 access denied) — ACPI WMI method calls need administrator [ExecMethod Get_WMI]\n",
+            "  * handshake: handshake failed (0x80070005 access denied) — WMI denied the ACPI method call [ExecMethod Get_WMI]\n",
             "  * MSI_VGA: instance query failed (0x80041010 invalid class) — the provider did not register this class [ExecQuery(SELECT * FROM MSI_VGA)]\n",
             "  * control: root\\CIMV2 opened, so the WMI service itself answers\n",
         );

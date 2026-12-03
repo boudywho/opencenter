@@ -30,12 +30,13 @@
 
 use core::mem::ManuallyDrop;
 
-use windows::core::{BSTR, ComInterface, PCWSTR};
+use windows::core::{BSTR, ComInterface, IUnknown, IntoParam, PCWSTR};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CLSCTX_INPROC_SERVER,
-    SAFEARRAY,
+    CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE,
+    RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
+use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
@@ -103,6 +104,16 @@ fn varenum_or(a: VARENUM, b: VARENUM) -> VARENUM {
 /// `RPC_E_CHANGED_MODE`. See that module for why this is not an error.
 type Com = crate::com::ComGuard;
 
+/// Configure only our local WMI proxy, using the existing caller identity.
+#[allow(unsafe_code)]
+fn secure_proxy(proxy: impl IntoParam<IUnknown>) -> windows::core::Result<()> {
+    // SAFETY: this is a live COM proxy; a null auth identity uses the caller's token.
+    unsafe {
+        CoSetProxyBlanket(proxy, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Session: locator + namespace
 // ---------------------------------------------------------------------------
@@ -152,6 +163,9 @@ impl Session {
             )
         }
         .map_err(|e| wmi_err(WmiStep::ConnectServer, format!("ConnectServer({namespace})"), &e))?;
+        secure_proxy(&services).map_err(|e| {
+            wmi_err(WmiStep::ProxySecurity, format!("CoSetProxyBlanket({namespace})"), &e)
+        })?;
 
         Ok(Session {
             services,
@@ -188,7 +202,6 @@ impl Session {
     ///
     /// Returns how many objects were visited. A timeout or an exhausted enumerator
     /// ends the loop with `Ok`, a real failure is returned as a [`WmiError`].
-    #[allow(unsafe_code)]
     pub(crate) fn for_each(
         &self,
         wql: &str,
@@ -198,15 +211,7 @@ impl Session {
         f: &mut dyn FnMut(&IWbemClassObject) -> bool,
     ) -> core::result::Result<usize, WmiError> {
         let operation = format!("ExecQuery({wql})");
-        let flags =
-            WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
-        // SAFETY: "WQL" and the query are valid BSTRs; forward-only enumeration
-        // keeps memory bounded and Err is turned into a typed failure below.
-        let enumerator: IEnumWbemClassObject = unsafe {
-            self.services
-                .ExecQuery(&BSTR::from("WQL"), &BSTR::from(wql), flags, None)
-        }
-        .map_err(|e| wmi_err(step, &operation, &e))?;
+        let enumerator = self.query(wql, step)?;
 
         let mut seen = 0usize;
         while seen < max {
@@ -221,6 +226,25 @@ impl Session {
             }
         }
         Ok(seen)
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn query(&self, wql: &str, step: WmiStep) -> core::result::Result<IEnumWbemClassObject, WmiError> {
+        let operation = format!("ExecQuery({wql})");
+        let flags =
+            WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
+        // SAFETY: "WQL" and the query are valid BSTRs; forward-only enumeration
+        // keeps memory bounded and Err is turned into a typed failure below.
+        let enumerator: IEnumWbemClassObject = unsafe {
+            self.services
+                .ExecQuery(&BSTR::from("WQL"), &BSTR::from(wql), flags, None)
+        }
+        .map_err(|e| wmi_err(step, &operation, &e))?;
+
+        secure_proxy(&enumerator).map_err(|e| {
+            wmi_err(WmiStep::ProxySecurity, format!("CoSetProxyBlanket(IEnumWbemClassObject from {operation})"), &e)
+        })?;
+        Ok(enumerator)
     }
 
     /// `SELECT * FROM <class>`: instance count and the first `__PATH`.

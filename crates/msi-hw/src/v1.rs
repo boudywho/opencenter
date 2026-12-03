@@ -448,18 +448,14 @@ mod win {
 
     use super::*;
     use crate::v1_map::Class;
-    use windows::core::{BSTR, PCWSTR};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CLSCTX_INPROC_SERVER,
-    };
+    use crate::{diag::WmiStep, wmi::Session};
+    use windows::core::PCWSTR;
     use windows::Win32::System::Variant::{
         VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_EMPTY, VT_I2,
         VT_I4, VT_INT, VT_NULL, VT_UI1, VT_UI2, VT_UI4, VT_UINT,
     };
     use windows::Win32::System::Wmi::{
-        IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-        WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-        WBEM_GENERIC_FLAG_TYPE,
+        IWbemClassObject, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_GENERIC_FLAG_TYPE,
     };
 
     /// Row-fetch timeout for one `Next` call, milliseconds.
@@ -473,65 +469,23 @@ mod win {
         Error::Wmi(format!("{what}: {e}"))
     }
 
-    /// COM apartment for the lifetime of the port.
-    ///
-    /// Shared with the modern transport: it accepts an apartment the host already chose
-    /// (a GUI thread is normally STA before we run) instead of failing with
-    /// `RPC_E_CHANGED_MODE`. See `crate::com`.
-    type Com = crate::com::ComGuard;
-
     /// Live connection to `root\WMI`, able to query and update `MSI_*` instances.
     pub struct WinPort {
-        services: IWbemServices,
-        _com: Com,
+        session: Session,
     }
 
     impl WinPort {
         /// Connect to `root\WMI`. No class is opened here: the property classes are
         /// queried directly, exactly like `ManagementObjectSearcher` does.
         pub fn connect() -> Result<WinPort> {
-            let com = Com::new().map_err(|hr| {
-                Error::Wmi(format!("CoInitializeEx: 0x{hr:08X}"))
-            })?;
-            let locator: IWbemLocator = {
-                // SAFETY: WbemLocator is the registered CLSID for the WMI locator.
-                unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
-                    .map_err(|e| wmi_err("CoCreateInstance(WbemLocator)", e))?
-            };
-            // SAFETY: all arguments are valid BSTRs; a local namespace needs no credentials.
-            let services = unsafe {
-                locator.ConnectServer(
-                    &BSTR::from(crate::regs::WMI_NAMESPACE),
-                    &BSTR::from(""),
-                    &BSTR::from(""),
-                    &BSTR::from(""),
-                    WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
-                    &BSTR::from(""),
-                    None,
-                )
-            }
-            .map_err(|e| wmi_err("ConnectServer(ROOT\\WMI)", e))?;
             Ok(WinPort {
-                _com: com,
-                services,
+                session: Session::open(crate::regs::WMI_NAMESPACE)?,
             })
         }
 
         /// Every row of `SELECT * FROM <class>`, in provider order.
         fn rows(&self, class: Class) -> Result<Vec<IWbemClassObject>> {
-            let flags = WBEM_GENERIC_FLAG_TYPE(
-                WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
-            );
-            // SAFETY: valid BSTRs and a valid out-pointer; the enumerator is owned here.
-            let enumerator: IEnumWbemClassObject = unsafe {
-                self.services.ExecQuery(
-                    &BSTR::from("WQL"),
-                    &BSTR::from(class.query()),
-                    flags,
-                    None,
-                )
-            }
-            .map_err(|e| wmi_err(&format!("ExecQuery({})", class.name()), e))?;
+            let enumerator = self.session.query(&class.query(), WmiStep::InstanceQuery)?;
 
             let mut out = Vec::new();
             loop {
@@ -661,7 +615,7 @@ mod win {
             }
             // SAFETY: update the instance this query returned (`ManagementObject.Put()`).
             unsafe {
-                self.services.PutInstance(
+                self.session.services().PutInstance(
                     &obj,
                     // 0 = `WBEM_FLAG_CREATE_OR_UPDATE`, the flag `ManagementObject.Put()`
                     // uses with no options (windows 0.52 types this parameter as the

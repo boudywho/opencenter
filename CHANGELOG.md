@@ -2,6 +2,12 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.2.1 — Unreleased
+
+* Configure local WMI proxies to authenticate and impersonate the existing
+  caller, for both firmware method calls and instance enumeration. Diagnostics
+  distinguish a proxy setup failure from a provider denial without inferring elevation.
+
 ## 1.2.0 — Unreleased
 
 * Support offline provisioning of the audited MSI WMI schema without installing

@@ -69,7 +69,7 @@ inventory of every `MSI_*` class in `root\WMI` with its instance count. Typical 
 
 | Symptom | Meaning |
 |---|---|
-| `handshake failed (0x80070005 access denied)` | not elevated — the app must run as administrator |
+| `handshake failed (0x80070005 or 0x80041003 access denied)` | Windows denied the hardware method; check the separately reported elevation state and the failing operation |
 | `class lookup failed (0x80041010 invalid class)` | this firmware has no `MSI_ACPI`; the legacy probe takes over |
 | `instance query failed (0x80041002)` | the class exists but exposes no instances |
 | `namespace connection failed (0x8004100E)` | the WMI service itself is unhealthy |
@@ -207,7 +207,7 @@ rustup target add x86_64-pc-windows-gnu
 bash scripts/build-installer.sh
 ```
 
-Output: `dist/OpenCenter-1.2.0-setup.exe` plus the two standalone executables.
+Output: `dist/OpenCenter-1.2.1-setup.exe` plus the two standalone executables.
 
 Optional data files, read from next to the executable if present:
 

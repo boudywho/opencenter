@@ -29,7 +29,7 @@ Check that the files inside the installer match the loose executables:
 ```sh
 set -o pipefail
 for exe in opencenter.exe opencenter-cli.exe; do
-  7z x -so dist/OpenCenter-1.2.0-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
+  7z x -so dist/OpenCenter-1.2.1-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
 done
 ```
 
@@ -50,6 +50,10 @@ done
   provisioning, reboot, and check that MSI WMI instances answer. Confirm the
   Windows power controls in the Power tab work independently on Windows 11 and
   show an unavailable state if their API is absent on Windows 10.
+- **Local WMI authorization:** on the GF63 Thin 11UCX with the MSI schema already
+  registered, check that a normal elevated launch can enumerate live MSI instances
+  and complete `Get_WMI`. Leave writes disabled and compare the fan RPM reading.
+  The Linux build cannot validate Windows COM proxy behavior on that machine.
 
 The local installer is unsigned. The SHA-256 file records the local build's
 bytes; it does not provide an Authenticode signature or publisher identity.
