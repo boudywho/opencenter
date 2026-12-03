@@ -1,5 +1,14 @@
 # OpenCenter
 
+> **Experimental:** OpenCenter is still being tested across MSI laptop models and
+> firmware versions. If anything goes wrong, copy the exact error and
+> [open a new GitHub issue](https://github.com/boudywho/opencenter/issues/new).
+> Include your MSI model, Windows and OpenCenter versions, and the steps that
+> triggered the issue. If the app opens, go to **Settings → Diagnostics → Show
+> diagnostics → Save diagnostics file…**, then review and attach the report. If
+> the app cannot open, copy the startup error and check
+> `%LOCALAPPDATA%\OpenCenter\logs\opencenter.log` for details.
+
 A Rust replacement for the local laptop hardware controls in **MSI Center 2.0.76.0**.
 Available controls depend on the laptop's firmware and are listed in the app.
 
@@ -14,7 +23,8 @@ to a decompiled call site — see [`docs/re/REVERSE_ENGINEERING_SPEC.md`](docs/r
 
 ## Install
 
-Run **`OpenCenter-1.1.3-setup.exe`** on an Intel or AMD PC with **x64 Windows 10 or 11**.
+Run the [OpenCenter 1.1.3 installer](https://github.com/boudywho/opencenter/releases/tag/v1.1.3)
+on an Intel or AMD PC with **x64 Windows 10 or 11**.
 Setup works offline and installs both executables in `%ProgramFiles%\OpenCenter`.
 It requires no Rust toolchain, MSI Center/SDK, .NET, VC++ Redistributable, or WebView2.
 The GUI uses Windows' Direct3D 12 stack and can select the inbox software adapter when
