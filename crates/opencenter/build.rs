@@ -1,4 +1,4 @@
-//! Build script: embed `opencenter.manifest` into the window binary.
+//! Embed `opencenter.manifest` and the Open Dial icon into the window binary.
 //!
 //! Windows reads an application manifest from the `RT_MANIFEST` resource (id 1) inside
 //! the image. A `.manifest` file sitting next to the `.exe` is *not* consulted for a
@@ -34,11 +34,13 @@ const CLI_BIN: &str = "opencenter-cli";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=opencenter.manifest");
+    println!("cargo:rerun-if-changed=assets/open-dial.ico");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=OPENCENTER_MANIFEST_CLI");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let manifest = manifest_dir.join("opencenter.manifest");
+    let icon = manifest_dir.join("assets/open-dial.ico");
 
     // `cargo test` and Linux development builds never link a PE image; skip the work
     // (and the windres lookup) entirely there.
@@ -54,6 +56,9 @@ fn main() {
     }
 
     let toolchain = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let icon_resource = compile_resource("opencenter_icon", &format!("101 ICON {}\n", rc_path(&icon)), &toolchain);
+    println!("cargo:rustc-link-arg-bin={GUI_BIN}={}", icon_resource.display());
+
     if toolchain == "msvc" {
         for bin in bins {
             println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
@@ -65,46 +70,42 @@ fn main() {
         return;
     }
 
-    embed_with_windres(&manifest, &bins);
+    // Resource type 24 is RT_MANIFEST; id 1 is the process-wide manifest.
+    let manifest_resource = compile_resource(
+        "opencenter_manifest", &format!("1 24 {}\n", rc_path(&manifest)), &toolchain,
+    );
+    for bin in bins {
+        println!("cargo:rustc-link-arg-bin={bin}={}", manifest_resource.display());
+    }
 }
 
-/// Compile `<manifest>` into a COFF resource object and link it into every `bin`.
-fn embed_with_windres(manifest: &Path, bins: &[&str]) {
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let rc = out_dir.join("opencenter_manifest.rc");
-    let obj = out_dir.join("opencenter_manifest.o");
+fn rc_path(path: &Path) -> String {
+    let path = path.display().to_string().replace('\\', "/");
+    assert!(!path.contains('"'), "resource path contains a double quote: {path}");
+    format!("\"{path}\"")
+}
 
-    // windres runs the C preprocessor over the .rc, so prefer forward slashes and keep
-    // the path free of quote characters (a Cargo target dir never contains one).
-    let path = manifest.display().to_string().replace('\\', "/");
-    if path.contains('"') {
-        panic!("manifest path contains a double quote, cannot be referenced from a .rc: {path}");
-    }
-    // Resource type 24 is RT_MANIFEST; id 1 is the process-wide manifest.
-    fs::write(&rc, format!("1 24 \"{path}\"\n")).expect("write manifest .rc");
-
-    let windres = windres_command();
-    let status = Command::new(&windres)
-        .arg(&rc)
-        .arg("-O")
-        .arg("coff")
-        .arg("-o")
-        .arg(&obj)
+fn compile_resource(name: &str, contents: &str, toolchain: &str) -> PathBuf {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let rc = out.join(format!("{name}.rc"));
+    fs::write(&rc, contents).expect("write Windows resource script");
+    let (compiler, resource, mut command) = if toolchain == "msvc" {
+        let resource = out.join(format!("{name}.res"));
+        let mut command = Command::new("rc.exe");
+        command.arg("/nologo").arg("/fo").arg(&resource).arg(&rc);
+        ("rc.exe".to_string(), resource, command)
+    } else {
+        let resource = out.join(format!("{name}.o"));
+        let compiler = windres_command();
+        let mut command = Command::new(&compiler);
+        command.arg(&rc).args(["-O", "coff", "-o"]).arg(&resource);
+        (compiler, resource, command)
+    };
+    let status = command
         .status()
-        .unwrap_or_else(|e| {
-            panic!(
-                "failed to run {windres}: {e}\n\
-                 install the MinGW-w64 binutils for this target, or point WINDRES at a working \
-                 `windres` binary"
-            )
-        });
-    if !status.success() {
-        panic!("{windres} failed with {status} while embedding {}", manifest.display());
-    }
-
-    for bin in bins {
-        println!("cargo:rustc-link-arg-bin={bin}={}", obj.display());
-    }
+        .unwrap_or_else(|e| panic!("cannot run {compiler} to compile {}: {e}", rc.display()));
+    assert!(status.success(), "{compiler} failed with {status} compiling {}", rc.display());
+    resource
 }
 
 /// `WINDRES` if set, else the conventional MinGW-w64 cross prefix for the target arch.

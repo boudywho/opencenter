@@ -2,6 +2,12 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.2.3 — 2026-12-03
+
+* Use Open Dial for the app, taskbar, notification area, installer, and uninstaller.
+* Includes the sidebar, Windows tray behavior, MSI WMI connection fixes, and
+  optional offline schema provisioning from the 1.2.0–1.2.2 development builds.
+
 ## 1.2.2 — Unreleased
 
 * Move navigation to the sidebar and show MSI firmware controls first under

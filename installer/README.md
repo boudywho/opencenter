@@ -1,6 +1,6 @@
 # OpenCenter Windows installer
 
-`OpenCenter-1.2.2-setup.exe` installs the Rust GUI and console tool offline on
+`OpenCenter-1.2.3-setup.exe` installs the Rust GUI and console tool offline on
 native x64 Windows 10 and 11. Run setup with administrator rights. The destination
 is `%ProgramFiles%\OpenCenter`; custom destinations are no longer supported for
 the elevated application. Setup offers desktop and Start menu shortcuts.
@@ -15,7 +15,7 @@ loaded from next to the executable if present.
 ## Install, upgrade and remove
 
 ```bat
-OpenCenter-1.2.2-setup.exe /S
+OpenCenter-1.2.3-setup.exe /S
 "%ProgramFiles%\OpenCenter\uninstall.exe" /S
 ```
 
@@ -52,7 +52,7 @@ automates the extraction and validates the result. It needs Python 3 and an
 From an administrator Command Prompt, provision it with setup:
 
 ```bat
-OpenCenter-1.2.2-setup.exe /SCHEMA="C:\path\to\msiapcfg.dll"
+OpenCenter-1.2.3-setup.exe /SCHEMA="C:\path\to\msiapcfg.dll"
 ```
 
 Or preview and apply the same change after installing OpenCenter:
@@ -99,7 +99,7 @@ Install Rust 1.88 or later, the `x86_64-pc-windows-gnu` Rust target, MinGW-w64
 
 ```sh
 bash scripts/build-installer.sh
-7z l dist/OpenCenter-1.2.2-setup.exe
+7z l dist/OpenCenter-1.2.3-setup.exe
 sha256sum -c SHA256SUMS.txt
 ```
 

@@ -60,6 +60,8 @@ impl Tab {
 pub fn run() -> Result<(), String> {
     let settings = Settings::load();
     let minimized = std::env::args().any(|a| a == "--minimized") || settings.start_minimized;
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/open-dial.png"))
+        .map_err(|error| format!("Could not decode the OpenCenter window icon: {error}"))?;
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -72,7 +74,8 @@ pub fn run() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_size.0, settings.window_size.1])
             .with_min_inner_size([640.0, 520.0])
-            .with_title("OpenCenter"),
+            .with_title("OpenCenter")
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1609,7 +1612,11 @@ pub mod tray {
         };
         // SAFETY: the icon and window handles are live and owned by this process.
         unsafe {
-            data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            // Resource 101 is the Open Dial icon embedded by build.rs.
+            data.hIcon = GetModuleHandleW(PCWSTR::null())
+                .and_then(|module| LoadIconW(module, PCWSTR(101 as *const u16)))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default();
             let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let version_4 = added && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();

@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.2.2"
+readonly VERSION="1.2.3"
 readonly TARGET="x86_64-pc-windows-gnu"
 readonly PROFILE="release"
 readonly APP_NAME="opencenter"
@@ -79,8 +79,14 @@ for payload in "${SRC_EXE}" "${SRC_CLI}"; do
     /file format pei-x86-64/ { amd64 = 1 }
     /^Subsystem[[:space:]]/ { subsystem_ok = ($2 == (expect_gui ? "00000002" : "00000003")) }
     /Delay Import Directory/ { no_delay_imports = ($3 ~ /^0+$/ && $4 ~ /^0+$/) }
-    /Entry: ID: 0x000018,/ { manifest_type = 1 }
-    manifest_type && /Entry: ID: 0x000001,/ { manifest_id = 1 }
+    /   Entry: ID:/ && !/    Entry: ID:/ {
+      resource_type = $4
+      if (resource_type == "0x000018,") manifest_type = 1
+    }
+    /     Entry: ID:/ && !/      Entry: ID:/ {
+      if (resource_type == "0x000018," && $4 == "0x000001,") manifest_id = 1
+      if (resource_type == "0x00000e," && $4 == "0x000065,") app_icon = 1
+    }
     /DLL Name:/ {
       imports++
       dll = tolower($3)
@@ -90,9 +96,9 @@ for payload in "${SRC_EXE}" "${SRC_CLI}"; do
       }
     }
     END { exit !(amd64 && subsystem_ok && no_delay_imports && imports && !unexpected &&
-      (expect_gui ? manifest_id : !manifest_type)) }
+      (expect_gui ? manifest_id && app_icon : !manifest_type)) }
   ' <<< "${pe_headers}"; then
-    die "${payload} failed the x64 Windows system-DLL-only import check."
+    die "${payload} failed the Windows PE resource, subsystem, or import check."
   fi
   printf '    Windows system imports only: %s\n' "$(basename "${payload}")"
 done

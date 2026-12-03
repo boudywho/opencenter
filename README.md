@@ -209,7 +209,7 @@ rustup target add x86_64-pc-windows-gnu
 bash scripts/build-installer.sh
 ```
 
-Output: `dist/OpenCenter-1.2.2-setup.exe` plus the two standalone executables.
+Output: `dist/OpenCenter-1.2.3-setup.exe` plus the two standalone executables.
 
 Optional data files, read from next to the executable if present:
 

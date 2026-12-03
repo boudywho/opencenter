@@ -14,7 +14,7 @@
 Unicode true
 
 !define PRODUCT_NAME      "OpenCenter"
-!define PRODUCT_VERSION   "1.2.2"
+!define PRODUCT_VERSION   "1.2.3"
 !define PRODUCT_PUBLISHER "boudywho"
 !define PRODUCT_EXE       "opencenter.exe"
 !define PRODUCT_COPYRIGHT "Copyright (C) 2026 boudywho"
@@ -42,7 +42,7 @@ ShowUninstDetails show
 ;------------------------------------------------------------------------------
 ; Version resource (installer and uninstaller)
 ;------------------------------------------------------------------------------
-VIProductVersion "1.2.2.0"
+VIProductVersion "1.2.3.0"
 VIAddVersionKey /LANG=1033 "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Setup - offline MSI hardware controls"
@@ -59,6 +59,8 @@ VIAddVersionKey /LANG=1033 "LegalCopyright"  "${PRODUCT_COPYRIGHT}"
 !include "x64.nsh"
 
 !define MUI_ABORTWARNING
+!define MUI_ICON                   "..\crates\opencenter\assets\open-dial.ico"
+!define MUI_UNICON                 "..\crates\opencenter\assets\open-dial.ico"
 !define MUI_FINISHPAGE_RUN          "$INSTDIR\${PRODUCT_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT     "Launch ${PRODUCT_NAME}"
 !define MUI_STARTMENUPAGE_DEFAULTFOLDER  "${PRODUCT_NAME}"

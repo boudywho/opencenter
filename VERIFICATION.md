@@ -17,7 +17,7 @@ bounds, fan and temperature decoding, unavailable readings, and the dry-run
 gate against simulated hardware. Cross-checking compiles the Windows paths,
 including GUI, Task Scheduler, WMI and COM; it does not execute them.
 
-The packaging script checks the GUI manifest, Windows PE architecture and
+The packaging script checks the GUI manifest and Open Dial icon resource, Windows PE architecture and
 subsystems, normal imported DLLs, and that there are no delay imports. The
 allowed DLLs are Windows components. The DX12 renderer also loads Windows'
 `d3d12.dll` and `dxgi.dll` dynamically; the selected FXC path uses the inbox
@@ -29,7 +29,7 @@ Check that the files inside the installer match the loose executables:
 ```sh
 set -o pipefail
 for exe in opencenter.exe opencenter-cli.exe; do
-  7z x -so dist/OpenCenter-1.2.2-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
+  7z x -so dist/OpenCenter-1.2.3-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
 done
 ```
 
