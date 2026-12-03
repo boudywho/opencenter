@@ -30,6 +30,16 @@
 //! So: try MTA, fall back to STA, and treat "already initialised" as success — but only
 //! call `CoUninitialize` when *we* were the one who initialised, never for a thread that
 //! another component owns.
+//!
+//! # Ordering assumption
+//!
+//! MTA is requested first because the console binary has no UI framework and benefits
+//! from a free-threaded apartment. In the window this call happens *after* winit has
+//! already claimed the thread (eframe builds the event loop, then constructs `App`), so
+//! the request is refused and the inherited STA is used. If a future eframe ever called
+//! `App::new` first, this would claim the thread as MTA and winit's later `OleInitialize`
+//! would report the same conflict — harmless for this app (no OLE drag-and-drop of its
+//! own), but the comment is here so the assumption is visible.
 
 #![allow(unsafe_code)]
 
