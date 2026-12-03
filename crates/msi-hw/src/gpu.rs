@@ -15,7 +15,7 @@
 //! A MUX change always requires a restart: the vendor runs `shutdown /s` (S5) so the
 //! firmware can re-train the display path.
 
-use crate::error::Result;
+use crate::error::{Abi, Error, Result};
 use crate::regs::{ec, Method};
 use crate::transport::EcBus;
 
@@ -48,6 +48,14 @@ impl GpuState {
 }
 
 pub fn read<B: EcBus>(bus: &mut B) -> Result<GpuState> {
+    if bus.abi() == Abi::Legacy {
+        let ec_d1 = bus.read_ec(ec::SETTINGS_BLOCK_2)?;
+        return Ok(GpuState {
+            device_block0: bus.read_ec(ec::WEBCAM)?,
+            ap_block1: ec_d1,
+            ec_d1,
+        });
+    }
     let device = bus.read_block(Method::GetDevice, 1, 6)?;
     let ap = bus.read_block(Method::GetAp, 0, 6)?;
     Ok(GpuState {
@@ -69,11 +77,16 @@ pub fn encode_discrete_request(current: u8) -> u8 {
 /// Returns the byte written. The caller must treat this as "a restart is required";
 /// this function performs exactly one byte write and nothing else.
 pub fn request_discrete<B: EcBus>(bus: &mut B) -> Result<u8> {
-    // No blanket ABI refusal: `Abi::Legacy` is the property transport (`v1::V1Bus`),
-    // which routes 0xD1 to `MSI_System` instance 4. Transports that cannot serve an
-    // offset answer `Error::Unsupported` from `read_ec`/`write_ec` instead of guessing,
-    // so the check belongs there, not here.
-    let current = bus.read_ec(ec::SETTINGS_BLOCK_2)?;
+    // The legacy property map exposes the request byte but does not establish
+    // GPU switching support; MSI checks a separate memory location on that path.
+    if bus.abi() == Abi::Legacy {
+        return Err(Error::Unsupported("GPU switch support is not established by the legacy properties"));
+    }
+    let device = bus.read_block(Method::GetDevice, 1, 6)?;
+    if device[1] & 0x40 == 0 {
+        return Err(Error::Unsupported("firmware does not advertise the legacy GPU switch capability"));
+    }
+    let current = bus.read_block(Method::GetAp, 0, 6)?[1];
     let value = encode_discrete_request(current);
     bus.write_ec(ec::SETTINGS_BLOCK_2, value)?;
     Ok(value)

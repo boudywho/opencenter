@@ -1,26 +1,20 @@
 ;==============================================================================
-;  OpenCenter 1.1.2 -- Windows installer
+;  OpenCenter -- Windows installer
 ;------------------------------------------------------------------------------
 ;  NSIS 3.08 / Modern UI 2
 ;
 ;  Build:   scripts/build-installer.sh
 ;  Manual:  makensis -V2 installer/opencenter.nsi   (from the repo root)
 ;
-;  Output:  dist/OpenCenter-1.1.0-setup.exe
-;
 ;  Notes:
-;   * ANSI build (Unicode false) on purpose: the payload is a portable
-;     x86_64 executable with English-only UI, and it keeps the installer
-;     header readable by `strings -a` during packaging checks.
-;   * Fan.txt is optional. It is packed only when it exists at compile time
-;     (!if /FileExists) and it never overwrites a user-supplied copy.
-;   * %APPDATA%\OpenCenter is NEVER touched by the uninstaller.
+;   * Both amd64 executables are bundled; runtime libraries come from Windows.
+;   * Optional user-provided data and %APPDATA% are preserved on uninstall.
 ;==============================================================================
 
-Unicode false
+Unicode true
 
 !define PRODUCT_NAME      "OpenCenter"
-!define PRODUCT_VERSION   "1.1.2"
+!define PRODUCT_VERSION   "1.1.3"
 !define PRODUCT_PUBLISHER "boudywho"
 !define PRODUCT_EXE       "opencenter.exe"
 !define PRODUCT_COPYRIGHT "Copyright (C) 2026 boudywho"
@@ -30,7 +24,6 @@ Unicode false
 
 !define UNINST_KEY        "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define RUN_KEY           "Software\Microsoft\Windows\CurrentVersion\Run"
-!define TASK_NAME         "OpenCenter"
 !define CLI_EXE           "opencenter-cli.exe"
 !define DIST_DIR          "..\dist"
 !define LICENSE_FILE      "LICENSE.txt"
@@ -38,7 +31,6 @@ Unicode false
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${DIST_DIR}\OpenCenter-${PRODUCT_VERSION}-setup.exe"
 InstallDir "$PROGRAMFILES64\${PRODUCT_NAME}"
-InstallDirRegKey HKLM "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
@@ -50,7 +42,7 @@ ShowUninstDetails show
 ;------------------------------------------------------------------------------
 ; Version resource (installer and uninstaller)
 ;------------------------------------------------------------------------------
-VIProductVersion "1.1.2.0"
+VIProductVersion "1.1.3.0"
 VIAddVersionKey /LANG=1033 "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Setup - offline MSI hardware controls"
@@ -63,6 +55,8 @@ VIAddVersionKey /LANG=1033 "LegalCopyright"  "${PRODUCT_COPYRIGHT}"
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "WinVer.nsh"
+!include "x64.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN          "$INSTDIR\${PRODUCT_EXE}"
@@ -75,10 +69,23 @@ VIAddVersionKey /LANG=1033 "LegalCopyright"  "${PRODUCT_COPYRIGHT}"
 ; Start Menu folder chosen on the Start menu page.
 Var StartMenuFolder
 
+; Open existing files for write access without changing them. Check both before
+; replacing or removing either, so a running CLI does not leave a mixed install.
+!macro CheckProgramFile filename
+  ${If} ${FileExists} "$INSTDIR\${filename}"
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${filename}", i 0x40000000, i 7, p 0, i 3, i 0x80, p 0) p .r0'
+    ${If} $0 == -1
+      MessageBox MB_OK|MB_ICONSTOP "Setup cannot access ${filename}. Close OpenCenter and the CLI, verify the install directory is writable, and retry." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+!macroend
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${LICENSE_FILE}"
 !insertmacro MUI_PAGE_COMPONENTS
-!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_STARTMENU Application $StartMenuFolder
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -96,29 +103,47 @@ Var StartMenuFolder
   !error "Payload not found: ${DIST_DIR}\${PRODUCT_EXE} -- run scripts/build-installer.sh (or cargo build --release --target x86_64-pc-windows-gnu --features gui)."
 !endif
 
+!if /FileExists "${DIST_DIR}\${CLI_EXE}"
+!else
+  !error "Payload not found: ${DIST_DIR}\${CLI_EXE} -- run scripts/build-installer.sh."
+!endif
+
 !if /FileExists "${LICENSE_FILE}"
 !else
   !error "License file not found: ${LICENSE_FILE} (expected next to opencenter.nsi)."
-!endif
-
-; Fan.txt is optional. `!if /FileExists` makes a missing file a non-event, and
-; reading the table at compile time lets us skip a zero-byte placeholder too --
-; `!define /file` is used as an emptiness probe only and is undefined again.
-!if /FileExists "${DIST_DIR}\Fan.txt"
-  !define /file FAN_TXT_PEEK "${DIST_DIR}\Fan.txt"
-  !if "${FAN_TXT_PEEK}" != ""
-    !define FAN_TXT_AVAILABLE
-  !endif
-  !undef FAN_TXT_PEEK
 !endif
 
 ;==============================================================================
 ;  Installer
 ;==============================================================================
 Function .onInit
-  ; HKLM autostart + per-machine shortcuts: always the machine context.
+  ${IfNot} ${AtLeastWin10}
+  ${OrIfNot} ${IsNativeAMD64}
+    MessageBox MB_OK|MB_ICONSTOP "OpenCenter requires x64 Windows 10 or Windows 11 on an Intel or AMD PC." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  ; Keep the registry view used by existing installers.
+  SetRegView 32
   SetShellVarContext all
-  ; /S (silent) and /D= are handled natively by NSIS; nothing to do here.
+  StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCT_NAME}"
+  ReadRegStr $0 HKLM "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} $0 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "An older OpenCenter install was found outside Program Files. Back up files in that folder and remove the old install before running setup again." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  ; Never write an elevated payload through a junction or symbolic link.
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      MessageBox MB_OK|MB_ICONSTOP "The OpenCenter installation directory is a link. Setup requires a regular directory in Program Files." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 ;------------------------------------------------------------------------------
@@ -127,32 +152,28 @@ FunctionEnd
 Section "!${PRODUCT_NAME} (required)" SecCore
   SectionIn RO
 
+  !insertmacro CheckProgramFile "${PRODUCT_EXE}"
+  !insertmacro CheckProgramFile "${CLI_EXE}"
+  ClearErrors
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File "${DIST_DIR}\${PRODUCT_EXE}"
-
-  ; The console front end (same code, plain stdout). Optional because the window is
-  ; the product; it is only added by the component below.
-  File /nonfatal "${DIST_DIR}\${CLI_EXE}"
-
-  ; Optional vendor table: packed only when it exists at build time and only
-  ; when it is non-empty (an empty table is useless -- the app would parse zero
-  ; model rows either way). It never replaces a Fan.txt the user put there.
-  !ifdef FAN_TXT_AVAILABLE
-    SetOverwrite off
-    File "${DIST_DIR}\Fan.txt"
-    SetOverwrite on
-  !endif
-
+  File "${DIST_DIR}\${CLI_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "OpenCenter could not write its program files. Close OpenCenter and the CLI, verify the install directory is writable, and retry." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
 
-  ; Upgrades: drop whatever an older version registered (1.0.0 used a Run-key
-  ; value), so unticking the autostart component really leaves nothing behind.
+  ; Older versions could register an ineffective Run value in either registry view.
   DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
-  nsExec::Exec 'schtasks /Delete /TN "${TASK_NAME}" /F'
-  Pop $0
+  SetRegView 64
+  DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
+  SetRegView 32
 
   ; Add/Remove Programs entry
+  ClearErrors
   WriteRegStr   HKLM "${UNINST_KEY}" "DisplayName"          "${PRODUCT_NAME}"
   WriteRegStr   HKLM "${UNINST_KEY}" "DisplayVersion"       "${PRODUCT_VERSION}"
   WriteRegStr   HKLM "${UNINST_KEY}" "Publisher"            "${PRODUCT_PUBLISHER}"
@@ -163,6 +184,11 @@ Section "!${PRODUCT_NAME} (required)" SecCore
   WriteRegStr   HKLM "${UNINST_KEY}" "AppId"                "${APP_ID}"
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify"             1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair"             1
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "Windows could not register OpenCenter in Apps & features." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
 SectionEnd
 
 ;------------------------------------------------------------------------------
@@ -196,54 +222,30 @@ Section "Start Menu shortcuts" SecStartMenu
 SectionEnd
 
 ;------------------------------------------------------------------------------
-; Autostart (default ON, but a component so it can be unticked / silent-skipped)
-;   HKLM\...\Run  OpenCenter = "<install dir>\opencenter.exe" --minimized
-; The app additionally has its OWN per-user toggle (HKCU) in Settings; the two
-; are independent (documented in installer/README.md).
-;------------------------------------------------------------------------------
-Section "Start ${PRODUCT_NAME} when Windows starts" SecAutostart
-  ; A Run-key entry would launch the app with a filtered token, and the ACPI WMI
-  ; methods need administrator. A logon task with RunLevel=Highest starts it elevated
-  ; with no UAC prompt — the same effect MSI gets from its SYSTEM service, without
-  ; installing a service.
-  DetailPrint "Registering the logon task..."
-  nsExec::ExecToLog 'schtasks /Create /TN "${TASK_NAME}" /TR "\"$INSTDIR\${PRODUCT_EXE}\" --minimized" /SC ONLOGON /RL HIGHEST /F'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "schtasks returned $0 - falling back to the Run key (UAC prompt at logon)."
-    WriteRegStr HKLM "${RUN_KEY}" "${PRODUCT_NAME}" '"$INSTDIR\${PRODUCT_EXE}" --minimized'
-  ${EndIf}
-SectionEnd
-
-;------------------------------------------------------------------------------
 ; Component descriptions
 ;------------------------------------------------------------------------------
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} \
-    "The OpenCenter program itself (opencenter.exe). Required."
+    "The OpenCenter window and command-line tool. Required."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} \
     "Put an OpenCenter shortcut on the desktop."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} \
     "Add OpenCenter, the tray launcher and the uninstaller to the Start menu."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} \
-    "Add OpenCenter to the machine-wide autostart (HKLM Run key) and start it minimized in the notification area at every logon. The app itself also has a separate per-user toggle in its Settings panel."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ;==============================================================================
 ;  Uninstaller
 ;==============================================================================
 Function un.onInit
+  SetRegView 32
   SetShellVarContext all
-FunctionEnd
-
-; Kill a running instance. Failure is never fatal:
-;   taskkill returns 0 when killed, 128 when the process was not running,
-;   and other codes for access problems -- all are ignored on purpose.
-Function un.KillApp
-  DetailPrint "Stopping running ${PRODUCT_NAME} instance..."
-  nsExec::Exec 'taskkill /IM ${PRODUCT_EXE} /F'
-  Pop $0
-  ; $0 intentionally unchecked (128 = not running)
+  ReadRegStr $0 HKLM "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 != "$PROGRAMFILES64\${PRODUCT_NAME}"
+  ${OrIf} $INSTDIR != $0
+    MessageBox MB_OK|MB_ICONSTOP "The OpenCenter installation directory could not be verified." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
 FunctionEnd
 
 ; Desktop + Start menu shortcuts (folder name read back from the install).
@@ -260,35 +262,39 @@ Function un.RemoveShortcuts
   RMDir "$SMPROGRAMS\$0"
 FunctionEnd
 
-; Autostart value + Add/Remove Programs registration.
+; Remove legacy Run values and Add/Remove Programs registration.
 Function un.RemoveRegistry
   DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
-  DetailPrint "Removing the logon task..."
-  nsExec::Exec 'schtasks /Delete /TN "${TASK_NAME}" /F'
-  Pop $0
+  SetRegView 64
+  DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
+  SetRegView 32
   DeleteRegKey  HKLM "${UNINST_KEY}"
 FunctionEnd
 
-; Full non-interactive removal: used for `uninstall.exe /S` and for the
-; Add/Remove Programs "quiet" path. Never removes %APPDATA%\OpenCenter.
-Function un.SilentUninstall
-  Call un.KillApp
+Section "Uninstall"
+  !insertmacro CheckProgramFile "${PRODUCT_EXE}"
+  !insertmacro CheckProgramFile "${CLI_EXE}"
+  ; Resolve a missing task versus an actual deletion failure through the same
+  ; Task Scheduler implementation used by Settings and the CLI.
+  IfFileExists "$INSTDIR\${CLI_EXE}" 0 task_done
+  nsExec::ExecToLog '"$INSTDIR\${CLI_EXE}" autostart off'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "OpenCenter could not remove its Windows logon task. See the setup details and retry." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+  task_done:
+  ClearErrors
+  Delete "$INSTDIR\${PRODUCT_EXE}"
+  Delete "$INSTDIR\${CLI_EXE}"
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "OpenCenter could not remove its program files. Close OpenCenter (including the tray icon) and the CLI, then retry." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   Call un.RemoveShortcuts
   Call un.RemoveRegistry
-  RMDir /r "$INSTDIR"
-FunctionEnd
-
-Section "Uninstall"
-  ${If} ${Silent}
-    Call un.SilentUninstall
-  ${Else}
-    Call un.KillApp
-    DetailPrint "Removing program files..."
-    RMDir /r "$INSTDIR"
-    DetailPrint "Removing shortcuts..."
-    Call un.RemoveShortcuts
-    Call un.RemoveRegistry
-  ${EndIf}
-  ; %APPDATA%\OpenCenter\settings.ini and the app's own HKCU preferences are
-  ; user data and are preserved on purpose.
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
 SectionEnd

@@ -112,16 +112,20 @@ impl<B: EcBus + 'static> Hardware<B> {
 
     /// Raise or lower the ceiling accepted for PL1/PL2.
     pub fn set_pl_max(&mut self, pl_max: u16) {
-        self.pl_max = pl_max.clamp(regs::limits::POWER_MIN_W, 400);
+        self.pl_max = pl_max.clamp(regs::limits::POWER_MIN_W, u8::MAX.into());
     }
 
     pub fn with_pl_max(mut self, pl_max: u16) -> Self {
-        self.pl_max = pl_max.clamp(regs::limits::POWER_MIN_W, 400);
+        self.set_pl_max(pl_max);
         self
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     pub fn abi(&self) -> Abi {
@@ -158,15 +162,24 @@ impl<B: EcBus + 'static> Hardware<B> {
         let out = f(&mut gated);
         let actions = gated.take_actions();
         let suppressed = gated.suppressed();
-        let value = out?;
         self.actions.extend(actions.iter().cloned());
+        let value = match out {
+            Err(error) if self.mode.is_apply() && !actions.is_empty() => {
+                return Err(Error::Other(format!(
+                    "Write sequence stopped after {} attempted step(s); some settings may have changed: {error}",
+                    actions.len(),
+                )));
+            }
+            result => result?,
+        };
         Ok((value, actions, suppressed))
     }
 
     pub fn set_profile(&mut self, p: profile::Profile) -> Result<WriteReport> {
         let (value, actions, suppressed) = self.gated(|g| profile::write(g, p))?;
         let verified = if self.mode.is_apply() {
-            Some(profile::read(&mut self.bus)?.profile == Some(p))
+            let actual = profile::read(&mut self.bus)?;
+            Some(actual.profile == Some(p) && actual.capable && actual.active)
         } else {
             None
         };
@@ -245,7 +258,8 @@ impl<B: EcBus + 'static> Hardware<B> {
     ) -> Result<WriteReport> {
         let (seq, actions, suppressed) = self.gated(|g| fan::write_curve(g, index, points))?;
         let verified = if self.mode.is_apply() {
-            Some(fan::custom_curve_active(&mut self.bus).unwrap_or(false))
+            let actual = fan::read_fan(&mut self.bus, index)?;
+            Some(actual.points() == *points && fan::custom_curve_active(&mut self.bus)?)
         } else {
             None
         };
@@ -255,7 +269,7 @@ impl<B: EcBus + 'static> Hardware<B> {
                 points,
                 seq.last().copied().unwrap_or(0)
             ),
-            Some(false) => "curve written but the custom-curve flag did not stick".to_string(),
+            Some(false) => "fan curve or custom-mode flag did not match on read-back".to_string(),
             None => format!(
                 "would write fan {index} curve {:?} and enable EC 0xD4 bit7 ({} suppressed)",
                 points, suppressed
@@ -271,8 +285,9 @@ impl<B: EcBus + 'static> Hardware<B> {
 
     pub fn restore_auto_curve(&mut self) -> Result<WriteReport> {
         let (value, actions, suppressed) = self.gated(|g| fan::restore_auto_curve(g))?;
+        let verified = self.mode.is_apply().then(|| fan::custom_curve_active(&mut self.bus).map(|enabled| !enabled)).transpose()?;
         let detail = if self.mode.is_apply() {
-            format!("EC 0xD4 = 0x{value:02X}, EC curves restored")
+            format!("requested automatic EC curves (EC 0xD4 = 0x{value:02X})")
         } else {
             format!(
                 "would clear EC 0xD4 bit7 (0x{value:02X}) ({} suppressed)",
@@ -282,7 +297,7 @@ impl<B: EcBus + 'static> Hardware<B> {
         Ok(WriteReport {
             applied: self.mode.is_apply(),
             actions,
-            verified: None,
+            verified,
             detail,
         })
     }
@@ -350,7 +365,7 @@ impl<B: EcBus + 'static> Hardware<B> {
     pub fn request_discrete_gpu(&mut self) -> Result<WriteReport> {
         let (value, actions, suppressed) = self.gated(|g| gpu::request_discrete(g))?;
         let verified = if self.mode.is_apply() {
-            Some(gpu::read(&mut self.bus)?.discrete_requested())
+            Some(self.bus.read_ec(regs::ec::SETTINGS_BLOCK_2)? == value)
         } else {
             None
         };
@@ -374,6 +389,7 @@ impl<B: EcBus + 'static> Hardware<B> {
 
     pub fn set_dynamic_boost(&mut self, watts: u8) -> Result<WriteReport> {
         let (value, actions, suppressed) = self.gated(|g| power::set_dynamic_boost(g, watts))?;
+        let verified = self.mode.is_apply().then(|| self.bus.read_ec(regs::ec::DYNAMIC_BOOST).map(|actual| actual == value)).transpose()?;
         let detail = if self.mode.is_apply() {
             format!("dynamic boost {watts} W enabled (EC 0x60 = 0x{value:02X})")
         } else {
@@ -385,13 +401,14 @@ impl<B: EcBus + 'static> Hardware<B> {
         Ok(WriteReport {
             applied: self.mode.is_apply(),
             actions,
-            verified: None,
+            verified,
             detail,
         })
     }
 
     pub fn set_thermal_target(&mut self, celsius: u8) -> Result<WriteReport> {
         let (value, actions, suppressed) = self.gated(|g| power::set_thermal_target(g, celsius))?;
+        let verified = self.mode.is_apply().then(|| self.bus.read_ec(regs::ec::THERMAL_TARGET).map(|actual| actual == value)).transpose()?;
         let detail = if self.mode.is_apply() {
             format!("thermal target {celsius} °C (EC 0x61 = 0x{value:02X})")
         } else {
@@ -403,7 +420,7 @@ impl<B: EcBus + 'static> Hardware<B> {
         Ok(WriteReport {
             applied: self.mode.is_apply(),
             actions,
-            verified: None,
+            verified,
             detail,
         })
     }

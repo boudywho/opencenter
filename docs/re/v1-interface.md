@@ -29,7 +29,7 @@ Implementation: `opencenter/crates/msi-hw/src/v1.rs` (transport) and
 | addressing model | class + **instance ordinal** + one byte-sized property named after the class |
 | CPU temperature | `MSI_CPU` ordinal **1** (`PerformanceMonitor.cs:2214-2223`) |
 | GPU temperature | `MSI_VGA` ordinal **1** (`PerformanceMonitor.cs:2168-2182`) |
-| fan tachometers | `MSI_AP` ordinals **2,3** = CPU (hi,lo), **4,5** = GPU (hi,lo) — *only two pairs* (`PerformanceMonitor.cs:2073-2105`) |
+| fan tachometers | `MSI_AP` ordinals **2,3** = CPU (lo,hi), **4,5** = GPU (lo,hi) — *only two pairs* (`PerformanceMonitor.cs:2073-2105`) |
 | shift mode / profile (EC 0xD2) | `MSI_System` ordinal **7** (`Shift.cs:346-374` read, `:470-476` write) |
 | cooler boost (EC 0x98) | **not on this interface** — kernel `MemRwService` only (`UserScenario.cs:190`, `:233-237`) |
 | fan-curve enable (EC 0xD4) | `MSI_System` ordinal **9**, bit 7 (`UserScenario.cs:3597-3612`, `:3772-3789`) |
@@ -121,10 +121,10 @@ and a decimal `VT_BSTR`, and writes `VT_I4` — matching the vendor's boxed `int
 
 | # | meaning | evidence | confidence |
 |---|---|---|---|
-| 2 | **CPU fan tachometer, high byte** | `PerformanceMonitor.cs:2073-2091` | observed |
-| 3 | **CPU fan tachometer, low byte** | `PerformanceMonitor.cs:2073-2091` | observed |
-| 4 | **GPU fan tachometer, high byte** | `PerformanceMonitor.cs:2093-2105` | observed |
-| 5 | **GPU fan tachometer, low byte** | `PerformanceMonitor.cs:2093-2105` | observed |
+| 2 | **CPU fan tachometer, low byte** | `PerformanceMonitor.cs:2073-2091` | observed |
+| 3 | **CPU fan tachometer, high byte** | `PerformanceMonitor.cs:2073-2091` | observed |
+| 4 | **GPU fan tachometer, low byte** | `PerformanceMonitor.cs:2093-2105` | observed |
+| 5 | **GPU fan tachometer, high byte** | `PerformanceMonitor.cs:2093-2105` | observed |
 | 6 | AC power accumulator, **low** byte — *not* a tachometer | `PerformanceMonitor.cs:1961-1996` | observed |
 | 7 | AC power accumulator, **high** byte — *not* a tachometer | `PerformanceMonitor.cs:1961-1996` | observed |
 | 0,1 | **not established** | — | — |

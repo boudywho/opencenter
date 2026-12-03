@@ -110,7 +110,7 @@ impl MockBus {
         }
         // Get_Device(1): [0] bit1 webcam, bit6 VGA type; [1] bit2 QC3; [2] bit3 backlight.
         bus.blocks
-            .insert((Method::GetDevice as u8, 1), vec![0x40, 0x00, 0x00, 0, 0, 0]);
+            .insert((Method::GetDevice as u8, 1), vec![0x40, 0x40, 0x00, 0, 0, 0]);
         // Get_Temperature(0): [0] CPU °C, [1] GPU °C, [2] unused.
         bus.blocks
             .insert((Method::GetTemperature as u8, 0), vec![65, 58, 0]);
@@ -165,6 +165,20 @@ impl EcBus for MockBus {
             Method::SetData => {
                 if let Some(&v) = data.first() {
                     self.ec.insert(param, v);
+                    use crate::regs::ec;
+                    let mirror = match param {
+                        ec::SHIFT_MODE => Some((Method::GetAp, 0, 2)),
+                        ec::KEYBOARD_BACKLIGHT => Some((Method::GetAp, 0, 3)),
+                        ec::SETTINGS_BLOCK_2 => Some((Method::GetAp, 0, 1)),
+                        ec::FAN_CURVE_ENABLE => Some((Method::GetAp, 1, 0)),
+                        ec::COOLER_BOOST => Some((Method::GetThermal, 3, 0)),
+                        _ => None,
+                    };
+                    if let Some((method, index, offset)) = mirror {
+                        if let Some(byte) = self.blocks.get_mut(&(method as u8, index)).and_then(|block| block.get_mut(offset)) {
+                            *byte = v;
+                        }
+                    }
                 }
                 Ok(vec![])
             }
@@ -176,7 +190,7 @@ impl EcBus for MockBus {
             Method::SetFan => {
                 let mut block = data.to_vec();
                 block.resize(8, 0);
-                self.blocks.insert((Method::SetFan as u8, param), block);
+                self.blocks.insert((Method::GetFan as u8, param), block);
                 Ok(vec![])
             }
             Method::GetAp | Method::GetThermal | Method::GetDevice | Method::GetTemperature => {
@@ -197,7 +211,7 @@ impl EcBus for MockBus {
         self.log.push((method as u8, 0, vec![]));
         match method {
             Method::GetWmi => Ok(vec![self.abi.major(), 0]),
-            _ => Ok(vec![]),
+            _ => Ok(self.blocks.get(&(method as u8, 0)).cloned().unwrap_or_default()),
         }
     }
 

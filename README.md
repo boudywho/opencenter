@@ -1,7 +1,7 @@
 # OpenCenter
 
-A lightweight, fully offline replacement for the hardware-control half of
-**MSI Center 2.0.76.0**, written in Rust.
+A Rust replacement for the local laptop hardware controls in **MSI Center 2.0.76.0**.
+Available controls depend on the laptop's firmware and are listed in the app.
 
 Built from a static reverse engineering pass over the official package
 (`MSI-Center.zip` → Inno Setup → `AppX` bundle → `DCv2/` → nested SDK installer).
@@ -14,22 +14,22 @@ to a decompiled call site — see [`docs/re/REVERSE_ENGINEERING_SPEC.md`](docs/r
 
 ## Install
 
-Download **`OpenCenter-1.0.0-setup.exe`** from the release page and run it.
+Run **`OpenCenter-1.1.3-setup.exe`** on an Intel or AMD PC with **x64 Windows 10 or 11**.
+Setup works offline and installs both executables in `%ProgramFiles%\OpenCenter`.
+It requires no Rust toolchain, MSI Center/SDK, .NET, VC++ Redistributable, or WebView2.
+The GUI uses Windows' Direct3D 12 stack and can select the inbox software adapter when
+it is available. If Windows cannot initialize graphics, OpenCenter displays an error
+and records it in `%LOCALAPPDATA%\OpenCenter\logs\opencenter.log`.
 
-* installs to `%PROGRAMFILES%\OpenCenter`, one `opencenter.exe`, no third-party DLLs;
-* components: desktop shortcut, Start-menu entries, and **“Start OpenCenter when
-  Windows starts”** (default on — registered as a logon **scheduled task** with
-  `RunLevel=Highest`, so it starts elevated with no UAC prompt, minimised to the tray);
-* silent install: `OpenCenter-1.0.0-setup.exe /S`, custom directory: `… /S /D=C:\Tools\OpenCenter`;
-* uninstall keeps `%APPDATA%\OpenCenter\settings.ini` so your preferences survive;
-* the window runs **elevated** (the ACPI WMI methods are not reachable from a filtered
-  token). The same toggle lives in Settings → Startup;
-* the console binary `opencenter-cli.exe` is installed alongside for scripting and is
-  never needed for normal use.
-
-**GUI first.** Double-clicking `opencenter.exe` opens the window. The CLI is the same
-binary with a subcommand — `opencenter status`, `opencenter --help`. If you only ever
-click the icon, you never need the terminal.
+* Launch **OpenCenter** from the Start menu and approve the Windows administrator prompt.
+  The console is optional: run `opencenter-cli status` from an administrator terminal.
+* Autostart is opt-in in **Settings → Startup**. It uses one logon task for the
+  administrator account that enables it. A normal upgrade preserves the existing task.
+* For unattended setup use `/S`. Close the GUI and CLI before upgrade or uninstall.
+  Uninstall preserves settings and user-supplied files such as `Fan.txt`.
+* Windows supplies WMI; after a namespace connection failure, OpenCenter can start the
+  existing Windows Management Instrumentation service and retry. Firmware that lacks
+  compatible MSI WMI classes cannot be made compatible by installing a runtime.
 
 ---
 
@@ -40,7 +40,7 @@ MSI laptops do not all expose the same ACPI surface, so the app probes and picks
 | Transport | What it is | Selected when |
 |---|---|---|
 | `ACPI WMI v2 / v3` | class `MSI_ACPI` in `root\WMI`, method table (`GetData`/`SetData`/`GetFan`/`GetTemperature`…), `Package_32`/`Package_64` buffers | `Get_WMI` answers and reports ABI ≥ 2 |
-| `legacy property interface` | classes `MSI_System`, `MSI_AP`, `MSI_CPU`, `MSI_VGA`, `MSI_Device`, `MSI_Software`, addressed by instance ordinal | `SELECT * FROM MSI_AP` returns rows and `MSI_ACPI` is absent |
+| `legacy property interface` | classes `MSI_System`, `MSI_AP`, `MSI_CPU`, `MSI_VGA`, `MSI_Device`, `MSI_Software`, addressed by instance ordinal | `SELECT * FROM MSI_AP` returns rows after the modern connection fails |
 
 That is the vendor's own order of preference (`MSIAPService/Service1.cs:524`, `:790`).
 The status bar always names the transport in use, and anything the chosen transport
@@ -86,12 +86,12 @@ pipe and no driver to install.
 | Fan RPM (all fans) | `Get_Fan(0)` 16-bit tachs, `RPM = 480 000 / count` | `status` |
 | Fan-curve temperature breakpoints | `Get_Temperature(1\|2)` | `status` |
 | GPU / display-path state | `Get_Device(1)[0]` bit6, `Get_AP(0)[1]` bit1 | `gpu` |
-| Legacy discrete-GPU request | `Set_Data(0xD1, (old & 0xFC) \| 0x01)` | `gpu --discrete` |
+| Legacy discrete-GPU request | `Set_Data(0xD1, (old & 0xFC) \| 0x01)`, requires the modern firmware capability bit and explicit confirmation | `gpu --discrete --confirm-gpu-switch` |
 | Battery % / AC | `GetSystemPowerStatus` | `status` |
 
-Transport: `root\WMI` → `MSI_ACPI.InstanceName='ACPI\PNP0C14\0_0'` with the
-`Package_32` / `Package_64` embedded parameter objects — the interface the vendor
-itself uses. Nothing else is opened.
+The modern transport discovers the `MSI_ACPI` instance in `root\WMI` and uses
+`Package_32` / `Package_64` for parameterized calls. The old literal instance path is
+a fallback.
 
 Readout is real, not raw bytes: the index→quantity mapping, the tach arithmetic and
 the curve layout are all traced to decompiled call sites (see spec §3.1 and §4.5).
@@ -102,7 +102,7 @@ NVAPI, not EC), EC page banking, and every cloud feature.
 
 ---
 
-## The window (`--gui`)
+## The window (`opencenter.exe`)
 
 One 880×700 window, a system-tray icon whose tooltip carries live temperatures, and
 nothing else running in the background. Layout:
@@ -132,8 +132,8 @@ nothing else running in the background. Layout:
 * Values are sampled once a second and kept for 180 s; the two charts auto-scale
   (`max+10 °C`, `max RPM × 1.15`).
 * Temperatures are colour-coded against the vendor's default 87 °C thermal target.
-* The charts are painted with `egui::Painter` — **no plotting crate**, so the GUI
-  dependency list stays `egui` + `eframe` and nothing else.
+* The charts are painted with `egui::Painter`; eframe renders the window through
+  wgpu's Direct3D 12 backend.
 * Tray icon: double-click restores (or hides) the window; the tooltip carries
   `CPU 65°C GPU 58°C — fans 2400 / 1797 RPM` on every sample.
 * Seven tabs, so every implemented control is reachable without a terminal:
@@ -161,11 +161,13 @@ nothing else running in the background. Layout:
 2. **`--apply` is required**, and the process must be elevated (ACPI WMI method
    invocation is restricted to administrators; the vendor hides this behind a
    `LocalSystem` service with a pipe any local user could talk to).
-3. **Bounds before the EC.** PL1/PL2 5…`pl_max` W, thermal target 60…100 °C,
+3. **Bounds before the EC.** PL1/PL2 5…`pl_max` W, at most 255 W and PL1 ≤ PL2;
+   thermal target 60…100 °C,
    dynamic boost 0…30 W, fan points 0…100 %, charge ceiling 50…100 %,
    backlight 0…100, profile only one of the seven traced codes.
-4. **Read-modify-write, never blind write.** Cooler Boost, the fan-curve flag and
-   the profile byte preserve unrelated bits exactly as the vendor code does.
+4. **Firmware checks before writes.** Writes require reachable controls; custom
+   fan-curve writes are limited to CPU/GPU indices 1 and 2. Shift profile changes
+   require the capability bit and engage the requested profile.
 5. **Verified, not assumed.** After an apply the value is read back through the
    same block and reported `verify: ok` or `verify: MISMATCH` — a WMI return code
    alone is never treated as success.
@@ -177,24 +179,18 @@ nothing else running in the background. Layout:
 
 ## Build
 
-Requirements: Rust (stable), and for the Windows target a mingw-w64 toolchain
-(`x86_64-w64-mingw32-gcc`) or MSVC.
+Release packaging on Linux: Rust 1.88 or later, the `x86_64-pc-windows-gnu` Rust
+target, MinGW-w64 compiler and binutils, Python 3, and NSIS 3.x.
 
 ```bash
 # native check + the full transfer/protocol test suite
-cargo test
+cargo test --locked --workspace --all-features
 
-# Windows executable, CLI only (~350 KB, no GUI dependencies)
 rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
-
-# Windows executable with the egui window + tray icon
-cargo build --release --target x86_64-pc-windows-gnu --features gui
+bash scripts/build-installer.sh
 ```
 
-Output: `target/x86_64-pc-windows-gnu/release/opencenter.exe`.
-It is a single portable executable — no installer, no service, no registry keys,
-no files written at runtime.
+Output: `dist/OpenCenter-1.1.3-setup.exe` plus the two standalone executables.
 
 Optional data files, read from next to the executable if present:
 
@@ -202,42 +198,41 @@ Optional data files, read from next to the executable if present:
   hint in `opencenter model`). Format is documented in the spec §6.
 * `WhisperModeList.txt` — comma separated model codes.
 
-Neither is required; without them the tool assumes 2 fans and reports whisper
-mode as unsupported.
+Neither is required. Tachometer readings work without a vendor fan table. A fan
+without a tach signal may be stopped; the observed count is not a physical inventory.
 
 ---
 
 ## Usage
 
 ```text
-opencenter status [--demo] [--json] [--watch N]   full read-only snapshot
-opencenter probe [--ec-dump]        dump every ABI block (read-only calibration)
-opencenter model                    SystemProductName + capability flags
-opencenter profile sport            performance profile
-opencenter fan cooler-boost on      Cooler Boost
-opencenter fan curve 1 30,40,50,60,80,95
-opencenter fan auto                 back to the EC's own curve
-opencenter power --pl1 60 --pl2 90
-opencenter power --dynamic-boost 25 --thermal 87
-opencenter battery --limit 80
-opencenter keyboard --level 100
-opencenter gpu [--discrete]         display-path state / legacy discrete request
-opencenter --gui                    window + system tray icon
+opencenter-cli status [--demo] [--json] [--watch N]
+opencenter-cli probe [--ec-dump]
+opencenter-cli model
+opencenter-cli profile sport
+opencenter-cli fan cooler-boost on
+opencenter-cli fan curve 1 30,40,50,60,80,95
+opencenter-cli fan auto
+opencenter-cli power --pl1 60 --pl2 90
+opencenter-cli power --dynamic-boost 25 --thermal 87
+opencenter-cli battery --limit 80
+opencenter-cli keyboard --level 100
+opencenter-cli gpu
 ```
 
 `--demo` swaps the transport for the in-memory mock so the whole control surface
 can be exercised on any machine:
 
 ```console
-$ opencenter profile sport --demo
+$ opencenter-cli profile sport --demo
   EC 0xD2 (performance profile) <- 0xC4
 dry-run: would write 0xC4 to EC 0xD2 (1 write(s) suppressed)
 
-$ opencenter power --pl1 60 --pl2 90 --demo
-  EC 0x50 (PL1) <- 0x37
+$ opencenter-cli power --pl1 60 --pl2 90 --demo
+  EC 0x50 (PL1) <- 0x2D
   EC 0x51 (PL2) <- 0x5A
   EC 0x50 (PL1) <- 0x3C
-dry-run: would write EC 0x50=0x37, EC 0x51=0x5A, EC 0x50=0x3C (3 suppressed)
+dry-run: would write EC 0x50=0x2D, EC 0x51=0x5A, EC 0x50=0x3C (3 suppressed)
 ```
 
 ---
@@ -267,18 +262,8 @@ crates/opencenter/        CLI (+ optional egui window and tray icon)
 
 ## Zero-telemetry verification
 
-See [`VERIFICATION.md`](VERIFICATION.md) for the reproducible audit: the resolved
-dependency tree, the imported DLL list of the release binary, and the source
-grep for URLs/sockets.
-
-Short version:
-
-* dependencies: `windows` (system API bindings) and, for the GUI feature only,
-  `eframe`/`egui`. Nothing else — the charts and the JSON writer are hand-written.
-* release binary imports: `KERNEL32`, `advapi32`, `msvcrt`, `ntdll`, `ole32`,
-  `oleaut32` (GUI build adds `gdi32`, `user32`, `dwmapi`, `opengl32`, …).
-* **no `winhttp`, `wininet`, `ws2_32`, `urlmon`, `dnsapi`** — verified by parsing
-  the executable's import table.
+See [`VERIFICATION.md`](VERIFICATION.md) for the checks run on the Windows
+payloads, and the clean-Windows and real-hardware checks still needed.
 
 ---
 

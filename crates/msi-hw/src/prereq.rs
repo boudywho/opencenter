@@ -458,11 +458,7 @@ pub fn wmi_probe_failed_problem(code: u32) -> Problem {
 /// The problem for a filtered (non-elevated) process token, or `None` when elevated.
 /// **Pure.**
 ///
-/// `CheckTokenMembership` on the Administrators SID returns `true` only when the SID
-/// is *enabled* in the token, so a member of Administrators who launched the process
-/// through UAC filtering — the SID is `SE_GROUP_USE_FOR_DENY_ONLY` — reads as `false`
-/// here. That is the distinction that matters: a filtered token cannot drive the
-/// ACPI WMI methods.
+/// A filtered token cannot drive the ACPI WMI methods.
 #[must_use]
 pub fn elevation_problem(elevated: bool) -> Option<Problem> {
     if elevated {
@@ -470,9 +466,7 @@ pub fn elevation_problem(elevated: bool) -> Option<Problem> {
     }
     Some(Problem {
         id: "not-elevated",
-        detail: "CheckTokenMembership(Administrators) says the Administrators SID is not \
-                 enabled in this process token: the process runs with a filtered \
-                 (non-elevated) token."
+        detail: "TokenElevation reports that this process is not elevated."
             .to_string(),
         repairable: false,
         remedy: "restart OpenCenter as administrator. OpenCenter is manifested \
@@ -745,9 +739,9 @@ mod win {
     use std::time::Instant;
 
     use windows::core::{Error as WinError, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, PSID};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS};
     use windows::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid,
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -1063,68 +1057,30 @@ mod win {
         ))
     }
 
-    /// `SID` storage for one well-known SID (`SECURITY_MAX_SID_SIZE` is 68).
-    ///
-    /// Aligned to 8 so the `SID` structure the API writes has the natural alignment
-    /// of the `DWORD` fields inside it.
-    #[repr(align(8))]
-    struct SidBuffer([u8; 68]);
-
-    /// Ask the process token whether the Administrators SID is **enabled**.
-    ///
-    /// `CheckTokenMembership` reports whether the SID is enabled, not merely present:
-    /// a member of Administrators who launched the process through UAC filtering
-    /// holds the group as `SE_GROUP_USE_FOR_DENY_ONLY`, so this returns `false` —
-    /// exactly the distinction that matters, because a filtered token cannot drive
-    /// the ACPI WMI methods (`crates/opencenter/src/elevation.rs` makes the same
-    /// point via `TokenElevation`; that check lives in the binary crate, which
-    /// depends on this one, so it cannot be called from here).
-    ///
-    /// We pass an explicit process token rather than a null handle so the answer
-    /// describes this process even if the calling thread is impersonating.
+    /// Query the primary process token's elevation state.
     fn is_elevated() -> Result<bool, String> {
-        use windows::Win32::Security::TOKEN_QUERY;
+        let mut token = HANDLE::default();
+        // SAFETY: the process pseudo-handle needs no cleanup; `token` is a valid out parameter.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|e| format!("OpenProcessToken(TOKEN_QUERY) failed: {e}"))?;
 
-        let mut sid = SidBuffer([0; 68]);
-        let mut sid_len: u32 = 68;
-        // SAFETY: `sid` is 68 bytes and 8-aligned, which is at least
-        // `SECURITY_MAX_SID_SIZE`; `sid_len` advertises exactly that capacity, and the
-        // API writes at most that many bytes into it. A null domain SID means "the
-        // local machine", which is what the builtin Administrators alias lives on.
-        unsafe {
-            CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                PSID::default(),
-                PSID(sid.0.as_mut_ptr().cast::<c_void>()),
-                &mut sid_len,
-            )
-        }
-        .map_err(|e| format!("CreateWellKnownSid(Administrators) failed: {e}"))?;
-
-        let mut token = windows::Win32::Foundation::HANDLE::default();
-        // SAFETY: `GetCurrentProcess` is a pseudo-handle requiring no cleanup;
-        // `token` is a valid out-parameter for one HANDLE. The token is closed on
-        // both paths below.
-        let opened =
-            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        opened.map_err(|e| format!("OpenProcessToken(TOKEN_QUERY) failed: {e}"))?;
-
-        let mut member = windows::Win32::Foundation::BOOL::default();
-        // SAFETY: `token` carries TOKEN_QUERY and is closed exactly once below; the
-        // SID buffer outlives the call and was filled by `CreateWellKnownSid`;
-        // `member` is a valid, aligned out-parameter for one BOOL.
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        // SAFETY: the primary token is open for TOKEN_QUERY and the buffer matches TokenElevation.
         let checked = unsafe {
-            CheckTokenMembership(
+            GetTokenInformation(
                 token,
-                PSID(sid.0.as_mut_ptr().cast::<c_void>()),
-                &mut member,
+                TokenElevation,
+                Some(ptr::from_mut(&mut elevation).cast()),
+                core::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
             )
         };
-        // SAFETY: `token` is the handle opened above, not used again afterwards.
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(token) };
+        // SAFETY: this is the owned handle returned by OpenProcessToken.
+        let _ = unsafe { CloseHandle(token) };
 
-        checked.map_err(|e| format!("CheckTokenMembership(Administrators) failed: {e}"))?;
-        Ok(member.as_bool())
+        checked.map_err(|e| format!("GetTokenInformation(TokenElevation) failed: {e}"))?;
+        Ok(elevation.TokenIsElevated != 0)
     }
 
     // -- Registry walk -----------------------------------------------------
@@ -1582,7 +1538,7 @@ mod tests {
         let problem = elevation_problem(false).expect("problem");
         assert_eq!(problem.id, "not-elevated");
         assert!(!problem.repairable);
-        assert!(problem.detail.contains("CheckTokenMembership"), "{}", problem.detail);
+        assert!(problem.detail.contains("TokenElevation"), "{}", problem.detail);
         // A failed query must fail closed and keep the reason.
         let failed = elevation_query_failed_problem("OpenProcessToken said no");
         assert_eq!(failed.id, "not-elevated");
@@ -1737,7 +1693,7 @@ problems (3)
       detail: Winmgmt reports SERVICE_STOPPED. Winmgmt is trigger-started on the WMI namespace paths, so this is not by itself fatal — but if a root\WMI call then fails, this is where to look. The usual cause of a Winmgmt that will not start is a firmware ACPI namespace whose PNP0C14 device does not start: the service cannot load its ACPI provider and stays stopped.
       remedy: run repair(): StartServiceW("Winmgmt"), then poll QueryServiceStatusEx until SERVICE_RUNNING (10 s budget). Winmgmt is trigger-started, so a stopped service is only a fault when it refuses to come up
   * not-elevated  [not repairable]
-      detail: CheckTokenMembership(Administrators) says the Administrators SID is not enabled in this process token: the process runs with a filtered (non-elevated) token.
+      detail: TokenElevation reports that this process is not elevated.
       remedy: restart OpenCenter as administrator. OpenCenter is manifested requireAdministrator, so a normal launch is elevated; a debugger, a scheduled task or a stripped manifest is not, and MSI_ACPI reads/writes will then fail with E_ACCESSDENIED.
   * acpi-wmi-service-missing  [not repairable]
       detail: ACPI\PNP0C14\0 exists but has no Service value: the device node is present in the firmware and nothing has bound a driver to it, so the ACPI WMI class is missing rather than the device.

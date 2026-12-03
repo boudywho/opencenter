@@ -51,6 +51,7 @@ pub fn read<B: EcBus>(bus: &mut B) -> Result<PowerState> {
 }
 
 fn check(field: &'static str, value: u16, min: u16, max: u16) -> Result<u8> {
+    let max = max.min(u8::MAX.into());
     if value < min || value > max {
         return Err(Error::Rejected(OutOfRange {
             field,
@@ -73,6 +74,10 @@ pub fn write_limits<B: EcBus>(
 ) -> Result<Vec<(u8, u8)>> {
     let pl1v = check("pl1", pl1, limits::POWER_MIN_W, pl_max)?;
     let pl2v = check("pl2", pl2, limits::POWER_MIN_W, pl_max)?;
+    if pl1v > pl2v {
+        return Err(Error::Other("PL1 cannot exceed PL2".into()));
+    }
+    let current_pl1 = bus.read_ec(ec::PL1)?;
     let mut seq = Vec::with_capacity(3);
 
     let step = |bus: &mut B, offset: u8, value: u8, seq: &mut Vec<(u8, u8)>| -> Result<()> {
@@ -84,7 +89,7 @@ pub fn write_limits<B: EcBus>(
     step(
         bus,
         ec::PL1,
-        PL1_INTERMEDIATE.min(pl1v),
+        PL1_INTERMEDIATE.min(pl1v).min(current_pl1),
         &mut seq,
     )?;
     step(bus, ec::PL2, pl2v, &mut seq)?;
@@ -103,6 +108,7 @@ pub fn set_dynamic_boost<B: EcBus>(bus: &mut B, watts: u8) -> Result<u8> {
         }));
     }
     let value = watts | 0x80;
+    bus.read_ec(ec::DYNAMIC_BOOST)?;
     bus.write_ec(ec::DYNAMIC_BOOST, value)?;
     Ok(value)
 }
@@ -117,6 +123,7 @@ pub fn set_thermal_target<B: EcBus>(bus: &mut B, celsius: u8) -> Result<u8> {
             max: limits::THERMAL_TARGET_MAX as i32,
         }));
     }
+    bus.read_ec(ec::THERMAL_TARGET)?;
     bus.write_ec(ec::THERMAL_TARGET, celsius)?;
     Ok(celsius)
 }
@@ -127,20 +134,21 @@ pub fn verify<B: EcBus>(
     pl1: u8,
     pl2: u8,
 ) -> Result<(u8, u8)> {
-    let state = read(bus)?;
-    if state.pl1 != pl1 {
+    let actual_pl1 = bus.read_ec(ec::PL1)?;
+    if actual_pl1 != pl1 {
         return Err(Error::VerifyFailed {
             what: "PL1",
             wrote: pl1,
-            read: state.pl1,
+            read: actual_pl1,
         });
     }
-    if state.pl2 != pl2 {
+    let actual_pl2 = bus.read_ec(ec::PL2)?;
+    if actual_pl2 != pl2 {
         return Err(Error::VerifyFailed {
             what: "PL2",
             wrote: pl2,
-            read: state.pl2,
+            read: actual_pl2,
         });
     }
-    Ok((state.pl1, state.pl2))
+    Ok((actual_pl1, actual_pl2))
 }

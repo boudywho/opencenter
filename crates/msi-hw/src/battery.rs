@@ -55,6 +55,7 @@ pub fn write<B: EcBus>(bus: &mut B, percent: u8, enabled: bool) -> Result<u8> {
         }));
     }
     let value = encode(percent, enabled);
+    read(bus)?;
     bus.write_ec(ec::CHARGE_LIMIT, value)?;
     Ok(value)
 }

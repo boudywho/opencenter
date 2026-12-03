@@ -2,6 +2,27 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.1.3 — 2026-12-03
+
+### Changed
+
+* Offline x64 Windows setup installs both executables in Program Files and
+  checks their runtime DLLs at build time. Autostart is an opt-in logon task
+  shared by Settings and the CLI. Uninstall preserves user-supplied files.
+* The GUI uses Direct3D 12 and can select the inbox Windows software adapter.
+  Startup failures show a Windows dialog and are written to the local log.
+
+### Fixed
+
+* Both front ends decode the flagged WMI handshake and fall back to the legacy
+  property interface. A failed namespace connection can recover a stopped WMI
+  service, and GUI repair reconnects without requiring a restart.
+* Invalid power limit pairs and unverified fan-curve indices are rejected before
+  any writes. Read-back mismatches now fail CLI commands.
+* Fixed legacy fan RPM byte order, idle GUI refresh, duplicate window launches,
+  and per-request WMI allocations. Missing hardware readings are shown as
+  unavailable and exported as JSON `null` where applicable.
+
 ## 1.1.2 — 2026-12-03
 
 Makes the app work inside a GUI process, and adds local-only diagnostics.

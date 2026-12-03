@@ -93,6 +93,9 @@ pub fn read_fan<B: EcBus>(bus: &mut B, index: u8) -> Result<FanBlock> {
 
 /// `true` when the EC currently runs the user curve (`Get_AP(1)[0]` bit 7).
 pub fn custom_curve_active<B: EcBus>(bus: &mut B) -> Result<bool> {
+    if bus.abi() == crate::Abi::Legacy {
+        return Ok(bus.read_ec(ec::FAN_CURVE_ENABLE)? & 0x80 != 0);
+    }
     let block = bus.read_block(Method::GetAp, 1, 3)?;
     Ok(block.first().map(|b| b & 0x80 != 0).unwrap_or(false))
 }
@@ -106,7 +109,15 @@ pub fn write_curve<B: EcBus>(
     index: u8,
     points: &[u8; limits::FAN_CURVE_POINTS],
 ) -> Result<Vec<u8>> {
-    for (i, p) in points.iter().enumerate() {
+    if !(1..=2).contains(&index) {
+        return Err(Error::Rejected(crate::error::OutOfRange {
+            field: "writable fan curve index",
+            value: index.into(),
+            min: 1,
+            max: 2,
+        }));
+    }
+    for p in points {
         if *p > limits::FAN_DUTY_MAX {
             return Err(Error::Rejected(crate::error::OutOfRange {
                 field: "fan curve point",
@@ -115,12 +126,11 @@ pub fn write_curve<B: EcBus>(
                 max: limits::FAN_DUTY_MAX as i32,
             }));
         }
-        let _ = i;
     }
     let current = read_fan(bus, index)?;
+    let ec_own = bus.read_ec(ec::FAN_CURVE_ENABLE)?;
     let block = current.with_points(points);
     bus.call(Method::SetFan, index, &block)?;
-    let ec_own = bus.read_ec(ec::FAN_CURVE_ENABLE)?;
     let enable = ec_own | 0x80;
     bus.write_ec(ec::FAN_CURVE_ENABLE, enable)?;
     Ok(vec![index, block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7], enable])

@@ -58,6 +58,7 @@ pub fn write<B: EcBus>(bus: &mut B, level: u8, enabled: bool) -> Result<u8> {
         }));
     }
     let value = encode(level, enabled);
+    read(bus)?;
     bus.write_ec(ec::KEYBOARD_BACKLIGHT, value)?;
     Ok(value)
 }

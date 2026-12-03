@@ -8,23 +8,21 @@ use std::process::ExitCode;
 
 type Hw = Hardware<Box<dyn EcBus>>;
 
-fn open_bus(demo: bool) -> Box<dyn EcBus> {
+fn open_hardware(demo: bool, mode: Mode) -> Result<Hw, String> {
     if demo {
-        return Box::new(msi_hw::transport::MockBus::new(msi_hw::Abi::V3));
+        return Ok(Hardware::new(Box::new(msi_hw::transport::MockBus::new(msi_hw::Abi::V3)), mode));
     }
     #[cfg(windows)]
     {
-        match msi_hw::wmi::WmiAcpi::connect() {
-            Ok(bus) => return Box::new(bus),
-            Err(e) => {
-                eprintln!("warning: {e}");
-                eprintln!("warning: no hardware access, every hardware call will report unsupported");
-            }
+        let mut opened = crate::backend::open();
+        if !opened.kind.is_hardware() {
+            return Err(opened.attempts.join("\n"));
         }
+        opened.hardware.set_mode(mode);
+        Ok(opened.hardware)
     }
-    Box::new(msi_hw::Unavailable::new(
-        "no ACPI WMI transport on this host",
-    ))
+    #[cfg(not(windows))]
+    Err("Hardware access requires Windows; use --demo to try the CLI without it.".into())
 }
 
 pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
@@ -38,12 +36,26 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
     let cmd = argv.remove(0);
     let demo = argv.iter().any(|a| a == "--demo");
     argv.retain(|a| a != "--demo");
-    let mut hw = Hardware::new(open_bus(demo), mode);
+    match cmd.as_str() {
+        "help" | "-h" | "--help" => {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        }
+        "autostart" => return autostart_cmd(&argv),
+        "status" | "st" | "probe" | "model" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" => {}
+        other => return Err(format!("unknown command '{other}' (try `opencenter-cli help`)")),
+    }
+    let mut hw = open_hardware(demo, mode)?;
 
     match cmd.as_str() {
         "status" | "st" => {
             let json = argv.iter().any(|a| a == "--json");
-            let watch: Option<u64> = arg_value(&argv, "--watch").and_then(|v| v.parse().ok());
+            let watch = argv.iter().position(|a| a == "--watch").map(|index| {
+                argv.get(index + 1)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|secs| *secs > 0)
+                    .ok_or("--watch needs a positive interval in seconds")
+            }).transpose()?;
             match watch {
                 Some(secs) => {
                     // Lightweight in-process polling loop: no service, no daemon.
@@ -83,20 +95,15 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
                 .ok_or("profile <comfort|green|eco|user|sport|powersurge|manual>")?;
             let p = profile::Profile::parse(name).ok_or_else(|| format!("unknown profile '{name}'"))?;
             let r = hw.set_profile(p).map_err(|e| e.to_string())?;
-            print_report(&r);
+            print_report(&r)?;
             Ok(ExitCode::SUCCESS)
         }
         "fan" => fan_cmd(&mut hw, &argv),
         "gpu" => gpu_cmd(&mut hw, &argv),
-        "autostart" => autostart_cmd(&argv),
         "power" => power_cmd(&mut hw, &argv),
         "battery" => battery_cmd(&mut hw, &argv),
         "keyboard" => keyboard_cmd(&mut hw, &argv),
-        "help" | "-h" | "--help" => {
-            print_usage();
-            Ok(ExitCode::SUCCESS)
-        }
-        other => Err(format!("unknown command '{other}' (try `opencenter help`)")),
+        _ => unreachable!("hardware command already validated"),
     }
 }
 
@@ -111,10 +118,7 @@ fn probe(hw: &mut Hw, argv: &[String]) {
             .map(|b| format!("{b:02X}"))
             .collect::<Vec<_>>()
             .join(" ");
-        match note {
-            Some(n) => println!("{name:<24} {param:>4}  {n}"),
-            None => println!("{name:<24} {param:>4}  {hex}"),
-        }
+        println!("{name:<24} {param:>4}  {hex} {}", note.unwrap_or_default());
     }
     if ec_dump {
         println!();
@@ -162,24 +166,24 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
                 _ => return Err("fan cooler-boost <on|off>".into()),
             };
             let r = hw.set_cooler_boost(on).map_err(|e| e.to_string())?;
-            print_report(&r);
+            print_report(&r)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("curve") => {
             let idx: u8 = argv
                 .get(1)
-                .ok_or("fan curve <index 1..3> <p1,p2,p3,p4,p5,p6>")?
+                .ok_or("fan curve <index 1..2> <p1,p2,p3,p4,p5,p6>")?
                 .parse()
-                .map_err(|_| "fan index must be 1..3".to_string())?;
+                .map_err(|_| "fan index must be 1..2".to_string())?;
             let csv = argv.get(2).ok_or("fan curve <index> <p1,p2,p3,p4,p5,p6>")?;
             let pts = parse_points(csv)?;
             let r = hw.set_fan_curve(idx, &pts).map_err(|e| e.to_string())?;
-            print_report(&r);
+            print_report(&r)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("auto") => {
             let r = hw.restore_auto_curve().map_err(|e| e.to_string())?;
-            print_report(&r);
+            print_report(&r)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("show") => {
@@ -208,8 +212,8 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
             }
             println!(
                 "cooler boost: {}   custom curve active: {}",
-                fan::read_cooler_boost(bus).map(|c| c.enabled).unwrap_or(false),
-                fan::custom_curve_active(bus).unwrap_or(false)
+                fan::read_cooler_boost(bus).map(|c| c.enabled.to_string()).unwrap_or_else(|e| format!("unavailable ({e})")),
+                fan::custom_curve_active(bus).map(|enabled| enabled.to_string()).unwrap_or_else(|e| format!("unavailable ({e})"))
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -218,30 +222,23 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
 }
 
 fn autostart_cmd(argv: &[String]) -> Result<ExitCode, String> {
-    use msi_hw::autostart::{self, AutostartConfig};
-    let cfg = AutostartConfig::for_current_exe();
+    if !cfg!(windows) {
+        return Err("Autostart requires Windows".into());
+    }
     match argv.first().map(|s| s.as_str()) {
         Some("on") | Some("enable") => {
-            autostart::enable(&cfg).map_err(|e| e.to_string())?;
-            println!("autostart enabled: {}", autostart::command_line(&cfg));
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("opencenter.exe");
+            crate::task::enable(&exe)?;
+            println!("autostart enabled: {}", crate::task::task_command(&exe));
             Ok(ExitCode::SUCCESS)
         }
         Some("off") | Some("disable") => {
-            autostart::disable(&cfg).map_err(|e| e.to_string())?;
+            crate::task::disable()?;
             println!("autostart disabled");
             Ok(ExitCode::SUCCESS)
         }
         None | Some("status") => {
-            match autostart::is_enabled(&cfg) {
-                Ok(on) => println!("autostart: {}", if on { "enabled" } else { "disabled" }),
-                Err(e) => println!("autostart: unknown ({e})"),
-            }
-            match autostart::current_value(&cfg) {
-                Ok(Some(v)) => println!("registry: {v}"),
-                Ok(None) => println!("registry: (unset)"),
-                Err(e) => println!("registry: unreadable ({e})"),
-            }
-            println!("would write: {}", autostart::command_line(&cfg));
+            println!("autostart: {}", if crate::task::is_enabled()? { "enabled" } else { "disabled" });
             Ok(ExitCode::SUCCESS)
         }
         Some(other) => Err(format!("autostart <on|off|status>, got '{other}'")),
@@ -276,7 +273,7 @@ fn gpu_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
         );
     }
     let r = hw.request_discrete_gpu().map_err(|e| e.to_string())?;
-    print_report(&r);
+    print_report(&r)?;
     println!();
     println!("the vendor follows this with an S5 shutdown (shutdown /s) so the firmware");
     println!("re-trains the display path; restart the machine to apply it.");
@@ -344,19 +341,25 @@ fn power_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
         }
     }
 
+    if boost.is_some_and(|watts| watts > regs::limits::DYNAMIC_BOOST_MAX_W) {
+        return Err("dynamic boost must be in 0..=30 W".into());
+    }
+    if thermal.is_some_and(|celsius| !(regs::limits::THERMAL_TARGET_MIN..=regs::limits::THERMAL_TARGET_MAX).contains(&celsius)) {
+        return Err("thermal target must be in 60..=100 °C".into());
+    }
     if let (Some(a), Some(b)) = (pl1, pl2) {
         let r = hw.set_power_limits(a, b).map_err(|e| e.to_string())?;
-        print_report(&r);
+        print_report(&r)?;
     } else if pl1.is_some() || pl2.is_some() {
         return Err("--pl1 and --pl2 must be given together".into());
     }
     if let Some(w) = boost {
         let r = hw.set_dynamic_boost(w).map_err(|e| e.to_string())?;
-        print_report(&r);
+        print_report(&r)?;
     }
     if let Some(t) = thermal {
         let r = hw.set_thermal_target(t).map_err(|e| e.to_string())?;
-        print_report(&r);
+        print_report(&r)?;
     }
 
     let state = power::read(hw.bus_mut()).map_err(|e| e.to_string())?;
@@ -400,11 +403,11 @@ fn battery_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
         current.percent,
         if current.enabled { "enabled" } else { "disabled" }
     );
-    if let Some(pct) = limit {
+    if let Some(pct) = limit.or_else(|| disable.then_some(100)) {
         let r = hw
             .set_charge_limit(pct, !disable)
             .map_err(|e| e.to_string())?;
-        print_report(&r);
+        print_report(&r)?;
     }
     if let Some(os) = battery::os_status() {
         println!(
@@ -443,23 +446,24 @@ fn keyboard_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
         current.level,
         if current.enabled { "on" } else { "off" }
     );
-    if let Some(l) = level {
+    if let Some(l) = level.or_else(|| off.then_some(current.level.min(regs::limits::BACKLIGHT_LEVEL_MAX))) {
         let r = hw.set_backlight(l, !off).map_err(|e| e.to_string())?;
-        print_report(&r);
+        print_report(&r)?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_report(r: &msi_hw::WriteReport) {
+fn print_report(r: &msi_hw::WriteReport) -> Result<(), String> {
     for a in &r.actions {
         println!("  {}", a.describe());
     }
     println!("{}: {}", if r.applied { "applied" } else { "dry-run" }, r.detail);
     match r.verified {
         Some(true) => println!("verify: ok"),
-        Some(false) => println!("verify: MISMATCH"),
+        Some(false) => return Err("Write verification failed: read-back did not match.".into()),
         None => {}
     }
+    Ok(())
 }
 
 fn print_status(hw: &mut Hw, s: &telemetry::Snapshot) {
@@ -471,24 +475,25 @@ fn print_status(hw: &mut Hw, s: &telemetry::Snapshot) {
     if !s.ec_firmware.is_empty() {
         println!("EC firmware      : {}", s.ec_firmware);
     }
-    println!(
-        "profile          : {} (raw 0x{:02X}, capable {}, active {})",
-        s.shift
-            .profile
-            .map(|p| p.name().to_string())
-            .unwrap_or_else(|| "unknown".into()),
-        s.shift.raw,
-        s.shift.capable,
-        s.shift.active
-    );
-    println!(
-        "power            : PL1 {} W, PL2 {} W, dynamic boost {} W ({}), thermal {} °C",
-        s.power.pl1,
-        s.power.pl2,
-        s.power.dynamic_boost_watts(),
-        if s.power.dynamic_boost_enabled() { "on" } else { "off" },
-        s.power.thermal_target
-    );
+    if s.has_reading("profile") {
+        println!(
+            "profile          : {} (raw 0x{:02X}, capable {}, active {})",
+            s.shift.profile.map(|p| p.name()).unwrap_or("unknown"),
+            s.shift.raw,
+            s.shift.capable,
+            s.shift.active
+        );
+    }
+    if s.has_reading("power limits") {
+        println!(
+            "power            : PL1 {} W, PL2 {} W, dynamic boost {} W ({}), thermal {} °C",
+            s.power.pl1,
+            s.power.pl2,
+            s.power.dynamic_boost_watts(),
+            if s.power.dynamic_boost_enabled() { "on" } else { "off" },
+            s.power.thermal_target
+        );
+    }
     println!(
         "temperatures     : CPU {} / GPU {}",
         fmt_temp(s.temps.cpu_c),
@@ -521,7 +526,7 @@ fn print_status(hw: &mut Hw, s: &telemetry::Snapshot) {
     );
     println!(
         "cooler boost     : {}   custom fan curve: {}",
-        s.cooler_boost.enabled, s.custom_curve
+        reading(s, "cooler boost", s.cooler_boost.enabled), reading(s, "custom curve", s.custom_curve)
     );
     // Block 0 is the tachometer block; blocks 1..3 carry duty curves.
     for f in s.fans.iter().filter(|f| f.index >= 1) {
@@ -534,25 +539,37 @@ fn print_status(hw: &mut Hw, s: &telemetry::Snapshot) {
         );
     }
     println!(
-        "curve temps      : cpu {:?} / gpu {:?}",
-        s.cpu_curve_temps, s.gpu_curve_temps
+        "curve temps      : CPU {} / GPU {}",
+        reading(s, "CPU curve temperatures", format!("{:?}", s.cpu_curve_temps)),
+        reading(s, "GPU curve temperatures", format!("{:?}", s.gpu_curve_temps))
     );
-    println!(
-        "keyboard         : level {} ({})",
-        s.keyboard.level,
-        if s.keyboard.enabled { "on" } else { "off" }
-    );
-    println!(
-        "charge ceiling   : {}% (limit {})",
-        s.charge.percent,
-        if s.charge.enabled { "enabled" } else { "disabled" }
-    );
+    if s.has_reading("keyboard backlight") {
+        println!(
+            "keyboard         : level {} ({})",
+            s.keyboard.level,
+            if s.keyboard.enabled { "on" } else { "off" }
+        );
+    }
+    if s.has_reading("charge ceiling") {
+        println!(
+            "charge ceiling   : {}% (limit {})",
+            s.charge.percent,
+            if s.charge.enabled { "enabled" } else { "disabled" }
+        );
+    }
     if let Some(os) = s.os_battery {
         println!(
             "battery (OS)     : {}% AC {} charging {}",
             os.percent, os.ac_online, os.charging
         );
     }
+    for warning in &s.warnings {
+        println!("unavailable      : {warning}");
+    }
+}
+
+fn reading(s: &telemetry::Snapshot, name: &str, value: impl ToString) -> String {
+    if s.has_reading(name) { value.to_string() } else { "unavailable".into() }
 }
 
 fn load_fan_table(argv: &[String]) -> fan::FanTable {
@@ -591,8 +608,7 @@ fn print_usage() {
         r#"opencenter — offline MSI hardware controls (no account, no network, no telemetry)
 
 usage:
-  opencenter                    open the window (Windows build with the gui feature)
-  opencenter <command> [args] [--apply]
+  opencenter-cli <command> [args] [--apply]
 
 Read-only by default: every write is printed as the exact EC offset/value pair
 that would be sent. Add --apply (as Administrator) to perform it.
@@ -604,18 +620,15 @@ commands:
   model [--fan-table FILE]     model detection and capability flags
   profile <name>               comfort|green|eco|user|sport|powersurge|manual
   fan cooler-boost <on|off>    EC 0x98 bit 7
-  fan curve <idx> p1..p6       fan curve, idx 1 = CPU, 2 = GPU, 3 = third fan
+  fan curve <idx> p1..p6       fan curve, idx 1 = CPU, 2 = GPU
   fan auto                     restore the EC's own curve (EC 0xD4 bit 7)
   fan show                     read fan blocks
   power --pl1 N --pl2 N        power limits (safe ordering, needs both)
         [--pl-max N] [--dynamic-boost N] [--thermal N]
   gpu [--discrete [--confirm-gpu-switch]]   GPU / display-path state; legacy request
-  autostart <on|off|status>    start with Windows (per-user, HKCU Run key)
+  autostart <on|off|status>    manage the GUI's Windows logon task
   battery [--limit N] [--disable]
   keyboard [--level N] [--off]
-
-  --gui                        open the window (Windows build with the gui feature);
-                               live temperature/fan charts plus the tray tooltip
 
 safety:
   * ACPI WMI only - no kernel driver, no port I/O, no pipe, no service
@@ -675,7 +688,16 @@ pub(crate) fn json_status(s: &telemetry::Snapshot) -> String {
     };
 
     let mut curve = Obj::new();
-    curve.arr("cpu", &s.cpu_curve_temps).arr("gpu", &s.gpu_curve_temps);
+    for (key, name, values) in [
+        ("cpu", "CPU curve temperatures", &s.cpu_curve_temps),
+        ("gpu", "GPU curve temperatures", &s.gpu_curve_temps),
+    ] {
+        if s.has_reading(name) {
+            curve.arr(key, values);
+        } else {
+            curve.raw(key, "null");
+        }
+    }
 
     let mut rpm = String::from("[");
     for (i, v) in s.fan_rpm.iter().enumerate() {
@@ -708,16 +730,22 @@ pub(crate) fn json_status(s: &telemetry::Snapshot) -> String {
         .num("wmi_major", s.wmi_version.0 as i64)
         .num("wmi_minor", s.wmi_version.1 as i64)
         .str("ec_firmware", &s.ec_firmware)
-        .obj("profile", &profile)
-        .obj("power", &power)
         .obj("temperatures", &temperatures)
         .raw("fan_rpm", &rpm)
         .obj("curve_temps", &curve)
-        .bool("cooler_boost", s.cooler_boost.enabled)
-        .bool("custom_fan_curve", s.custom_curve)
-        .raw("fans", &fans)
-        .obj("keyboard", &keyboard)
-        .obj("charge", &charge);
+        .raw("fans", &fans);
+    for (key, name, value) in [
+        ("profile", "profile", profile.finish()),
+        ("power", "power limits", power.finish()),
+        ("keyboard", "keyboard backlight", keyboard.finish()),
+        ("charge", "charge ceiling", charge.finish()),
+        ("cooler_boost", "cooler boost", s.cooler_boost.enabled.to_string()),
+        ("custom_fan_curve", "custom curve", s.custom_curve.to_string()),
+    ] {
+        root.raw(key, if s.has_reading(name) { &value } else { "null" });
+    }
+    let warnings = s.warnings.iter().map(|message| crate::json::escape(message)).collect::<Vec<_>>();
+    root.raw("warnings", &format!("[{}]", warnings.join(",")));
     if let Some(os) = s.os_battery {
         let mut b = Obj::new();
         b.num("percent", os.percent as i64)
@@ -730,6 +758,31 @@ pub(crate) fn json_status(s: &telemetry::Snapshot) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_watch_and_unverified_writes_are_errors() {
+        use super::*;
+
+        let invalid = ["status", "--demo", "--watch", "nonsense"].map(str::to_owned);
+        assert!(run(&invalid, Mode::DryRun).is_err());
+        let report = msi_hw::WriteReport {
+            applied: true,
+            actions: Vec::new(),
+            verified: Some(false),
+            detail: "test mismatch".into(),
+        };
+        assert!(print_report(&report).is_err());
+    }
+
+    #[test]
+    fn status_json_uses_null_for_unavailable_hardware() {
+        let mut bus = msi_hw::transport::MockBus::new(msi_hw::Abi::V3);
+        let mut snapshot = msi_hw::telemetry::snapshot(&mut bus).unwrap();
+        snapshot.warnings.push("charge ceiling: unsupported".into());
+        let json = super::json_status(&snapshot);
+        assert!(json.contains(r#""charge":null"#));
+        assert!(json.contains(r#""warnings":["charge ceiling: unsupported"]"#));
+    }
+
     #[test]
     fn json_status_is_balanced_and_has_the_expected_keys() {
         let mut bus = msi_hw::transport::MockBus::new(msi_hw::Abi::V3);

@@ -20,6 +20,17 @@
 mod cli;
 #[path = "../json.rs"]
 mod json;
+#[cfg(windows)]
+#[path = "../backend.rs"]
+mod backend;
+#[cfg(windows)]
+#[path = "../diaglog.rs"]
+mod diaglog;
+#[path = "../task.rs"]
+mod task;
+#[cfg(windows)]
+#[path = "../elevation.rs"]
+mod elevation;
 
 use msi_hw::gate::Mode;
 use std::process::ExitCode;

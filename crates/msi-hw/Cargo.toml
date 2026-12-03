@@ -3,6 +3,7 @@ name = "msi-hw"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Offline hardware abstraction layer for MSI laptops (ACPI WMI / EC), reverse engineered from MSI Center 2.0.76"
 

@@ -92,6 +92,34 @@ fn fan_curve_lands_in_bytes_1_to_6_and_enables_custom_curve() {
 }
 
 #[test]
+fn fan_curve_refuses_unverified_write_indices() {
+    let mut b = bus();
+    for index in [0, 3] {
+        assert!(fan::write_curve(&mut b, index, &[60; 6]).is_err());
+    }
+    assert!(b.log.is_empty());
+}
+
+#[test]
+fn power_limits_reject_unrepresentable_and_inverted_pairs_before_writing() {
+    let mut b = bus();
+    assert!(power::write_limits(&mut b, 256, 300, 400).is_err());
+    assert!(power::write_limits(&mut b, 90, 30, 250).is_err());
+    assert!(b.ec_writes().is_empty());
+}
+
+#[test]
+fn wmi_handshake_validates_flag_length_and_minimum_abi() {
+    use msi_hw::{wire::wmi_version, Error};
+
+    assert_eq!(wmi_version(&[1, 2, 7]).unwrap(), (2, 7));
+    assert_eq!(wmi_version(&[1, 3, 0]).unwrap(), (3, 0));
+    assert!(matches!(wmi_version(&[0, 3, 0]), Err(Error::MethodFailed { .. })));
+    assert!(matches!(wmi_version(&[1, 3]), Err(Error::ShortBlock { .. })));
+    assert!(matches!(wmi_version(&[1, 1, 0]), Err(Error::LegacyAbiRequired)));
+}
+
+#[test]
 fn fan_curve_rejects_out_of_range_duty() {
     let mut b = bus();
     let points = [10u8, 20, 30, 40, 50, 101];
@@ -115,7 +143,7 @@ fn power_limits_use_the_safe_ordering() {
     assert_eq!(
         seq,
         vec![
-            (regs::ec::PL1, 55), // intermediate
+            (regs::ec::PL1, 45), // intermediate must not raise the current PL1
             (regs::ec::PL2, 65),
             (regs::ec::PL1, 55),
         ]
@@ -377,6 +405,7 @@ fn v2_abi_drives_the_same_codecs() {
 fn fan_tach_conversion_matches_the_vendor_formula() {
     // RPM = 60_000_000 / ((hi<<8 | lo) * 2 * 62.5) = 480_000 / count
     assert_eq!(telemetry::tach_to_rpm(0, 0), None, "no tach signal");
+    assert_eq!(telemetry::tach_to_rpm(0xFF, 0xFF), None);
     assert_eq!(telemetry::tach_to_rpm(0, 0xC8), Some(2400)); // count 200
     assert_eq!(telemetry::tach_to_rpm(1, 0x0B), Some(1797)); // count 267
     assert_eq!(telemetry::tach_to_rpm(0x0B, 0xB8), Some(160)); // count 3000
@@ -386,6 +415,34 @@ fn fan_tach_conversion_matches_the_vendor_formula() {
         telemetry::tach_to_rpm(0, 1),
         "byte order must matter"
     );
+}
+
+#[test]
+fn fan_snapshot_uses_one_tach_read_and_honors_the_selected_count() {
+    let mut b = bus();
+    let snapshot = telemetry::snapshot_with_fans(&mut b, 1).unwrap();
+    assert_eq!(snapshot.fan_presence.count, 2);
+    assert_eq!(snapshot.fan_rpm, vec![Some(2400)]);
+    assert_eq!(b.log.iter().filter(|(method, param, _)| *method == regs::Method::GetFan as u8 && *param == 0).count(), 1);
+}
+
+#[test]
+fn firmware_string_offsets_exclude_the_already_removed_reply_flag() {
+    let mut b = bus();
+    let mut bytes = vec![0; 29];
+    bytes[1..7].copy_from_slice(b"E12345");
+    b.blocks.insert((regs::Method::GetEc as u8, 0), bytes);
+    assert_eq!(telemetry::read_ec_string(&mut b).unwrap(), "E12345");
+}
+
+#[test]
+fn demo_writes_are_visible_through_the_normal_read_back_blocks() {
+    let mut hw = msi_hw::Hardware::new(bus(), Mode::Apply);
+    assert_eq!(hw.set_profile(profile::Profile::Sport).unwrap().verified, Some(true));
+    assert_eq!(hw.set_fan_curve(1, &[55; 6]).unwrap().verified, Some(true));
+    assert_eq!(hw.restore_auto_curve().unwrap().verified, Some(true));
+    assert_eq!(hw.set_dynamic_boost(20).unwrap().verified, Some(true));
+    assert_eq!(hw.set_thermal_target(85).unwrap().verified, Some(true));
 }
 
 #[test]
@@ -481,7 +538,8 @@ fn discrete_request_is_a_single_byte_read_modify_write() {
     use msi_hw::gpu;
     use msi_hw::gate::{Gated, Mode};
     let mut b = bus();
-    b.ec.insert(regs::ec::SETTINGS_BLOCK_2, 0x40);
+    b.ec.insert(regs::ec::SETTINGS_BLOCK_2, 0xA0);
+    b.blocks.get_mut(&(regs::Method::GetAp as u8, 0)).unwrap()[1] = 0x40;
     {
         let mut g = Gated::new(&mut b, Mode::Apply);
         let v = gpu::request_discrete(&mut g).unwrap();
@@ -491,8 +549,16 @@ fn discrete_request_is_a_single_byte_read_modify_write() {
 }
 
 #[test]
+fn discrete_request_requires_the_firmware_capability_bit() {
+    let mut b = bus();
+    b.blocks.get_mut(&(regs::Method::GetDevice as u8, 1)).unwrap()[1] = 0;
+    assert!(msi_hw::gpu::request_discrete(&mut b).is_err());
+    assert!(b.ec_writes().is_empty());
+}
+
+#[test]
 fn package_choice_follows_the_call_site_buffer_not_the_table() {
-    use msi_hw::wire::{build, PACKAGE32, PACKAGE64};
+    use msi_hw::wire::{build, method_name, PACKAGE32, PACKAGE64};
     // Get_Thermal declares 58 bytes on V3, but every call site passes 7 → Package_32.
     assert_eq!(
         regs::Method::GetThermal.payload_len(Abi::V3, 3),
@@ -501,6 +567,8 @@ fn package_choice_follows_the_call_site_buffer_not_the_table() {
     );
     let (buf, big) = build(regs::Method::GetThermal, 3, &[0u8; 7], 7);
     assert!(!big, "a 7-byte call must stay in Package_32");
+    assert_eq!(method_name(Abi::V3, regs::Method::GetThermal), "Get_Thermal_64");
+    assert_eq!(method_name(Abi::V2, regs::Method::GetThermal), "Get_Thermal");
     assert_eq!(buf.len(), PACKAGE32);
     assert_eq!(buf[0], 3);
 

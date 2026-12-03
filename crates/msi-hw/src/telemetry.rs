@@ -39,6 +39,15 @@ pub struct Snapshot {
     pub raw_blocks: Vec<(&'static str, u8, Vec<u8>)>,
 }
 
+impl Snapshot {
+    /// Whether a named snapshot read succeeded. Failed reads carry a diagnostic.
+    pub fn has_reading(&self, name: &str) -> bool {
+        !self.warnings.iter().any(|warning| {
+            warning.split_once(": ").is_some_and(|(field, _)| field == name)
+        })
+    }
+}
+
 /// CPU / GPU package temperatures.
 ///
 /// `Get_Temperature(param 0)` returns three bytes; the vendor reads `[0]` as the CPU
@@ -74,7 +83,7 @@ pub fn read_temperatures<B: EcBus>(bus: &mut B) -> Result<Temps> {
 /// API_NB_Monitor/PerformanceMonitor.cs:2011, called as `CalculateFanSpeed(Data[0], Data[1])`.)
 pub fn tach_to_rpm(hi: u8, lo: u8) -> Option<u32> {
     let count = (hi as u32) << 8 | lo as u32;
-    if count == 0 {
+    if count == 0 || count == u16::MAX.into() {
         None
     } else {
         Some(480_000 / count)
@@ -108,13 +117,9 @@ impl FanPresence {
         let n = block.len().min(8);
         raw[..n].copy_from_slice(&block[..n]);
         let mut count = 0u8;
-        for i in 0..4usize {
-            let hi = block.get(i * 2).copied().unwrap_or(0);
-            let lo = block.get(i * 2 + 1).copied().unwrap_or(0);
-            let counter = ((hi as u16) << 8) | lo as u16;
-            let present = counter != 0x0000 && counter != 0xFFFF;
-            slots[i] = present;
-            if present {
+        for (slot, pair) in slots.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *slot = tach_to_rpm(pair[0], pair[1]).is_some();
+            if *slot {
                 count += 1;
             }
         }
@@ -135,16 +140,14 @@ pub fn measure_fan_presence<B: EcBus>(bus: &mut B) -> Result<FanPresence> {
 
 pub fn read_fan_tach<B: EcBus>(bus: &mut B, fan_count: u8) -> Result<Vec<Option<u32>>> {
     let block = bus.read_block(Method::GetFan, 0, 8)?;
-    let mut out = Vec::with_capacity(4);
-    for i in 0..4usize {
-        if (i as u8) >= fan_count.clamp(1, 4) {
-            break;
-        }
-        let hi = block.get(i * 2).copied().unwrap_or(0);
-        let lo = block.get(i * 2 + 1).copied().unwrap_or(0);
-        out.push(tach_to_rpm(hi, lo));
-    }
-    Ok(out)
+    Ok(decode_fan_tach(&FanPresence::from_block(&block), fan_count))
+}
+
+fn decode_fan_tach(presence: &FanPresence, fan_count: u8) -> Vec<Option<u32>> {
+    presence.raw.as_chunks::<2>().0.iter()
+        .take(fan_count.clamp(1, 4).into())
+        .map(|pair| tach_to_rpm(pair[0], pair[1]))
+        .collect()
 }
 
 /// The six fan-curve temperature breakpoints the EC reports for a fan.
@@ -194,35 +197,40 @@ pub fn snapshot_with_fans<B: EcBus>(bus: &mut B, requested_fans: u8) -> Result<S
     let ec_firmware = read_ec_string(bus).unwrap_or_default();
 
     let mut warnings: Vec<String> = Vec::new();
-    // Core state: without the profile byte there is nothing meaningful to show.
-    let shift = profile::read(bus)?;
+    let profile = profile::read(bus);
+    let temperatures = read_temperatures(bus);
+    let tach = measure_fan_presence(bus);
+    if profile.is_err() && tach.is_err() {
+        if let Err(e) = temperatures {
+            return Err(e);
+        }
+    }
+    let shift = read_or_warn(profile, "profile", &mut warnings);
     // Everything below degrades to "unknown" with a named reason. The legacy property
     // transport genuinely cannot serve several of these (see findings/v1-interface.md),
     // and a UI that refused to show temperatures because the backlight offset is
     // unavailable would be useless — but silently showing 0 would be a lie.
     let power = read_or_warn(power::read(bus), "power limits", &mut warnings);
     let cooler_boost = read_or_warn(fan::read_cooler_boost(bus), "cooler boost", &mut warnings);
-    let custom_curve = fan::custom_curve_active(bus).unwrap_or(false);
+    let custom_curve = read_or_warn(fan::custom_curve_active(bus), "custom curve", &mut warnings);
     let keyboard = read_or_warn(keyboard::read(bus), "keyboard backlight", &mut warnings);
     let charge = read_or_warn(battery::read(bus), "charge ceiling", &mut warnings);
 
     let mut fans = Vec::new();
-    for idx in 0..4u8 {
+    if let Ok(presence) = &tach {
+        fans.push(fan::FanBlock::from_bytes(0, presence.raw));
+    }
+    for idx in 1..4u8 {
         if let Ok(f) = fan::read_fan(bus, idx) {
             fans.push(f);
         }
     }
 
-    let temps = read_or_warn(read_temperatures(bus), "temperatures", &mut warnings);
-    let fan_presence = measure_fan_presence(bus).unwrap_or_default();
-    let fan_rpm = {
-        // Always read all four slots; absent ones come back as `None`.
-        let rpm = read_fan_tach(bus, 4).unwrap_or_default();
-        let _ = requested_fans;
-        rpm
-    };
-    let cpu_curve_temps = read_curve_temps(bus, 1).unwrap_or([0; 6]);
-    let gpu_curve_temps = read_curve_temps(bus, 2).unwrap_or([0; 6]);
+    let temps = read_or_warn(temperatures, "temperatures", &mut warnings);
+    let fan_presence = read_or_warn(tach, "fan speed", &mut warnings);
+    let fan_rpm = decode_fan_tach(&fan_presence, requested_fans);
+    let cpu_curve_temps = read_or_warn(read_curve_temps(bus, 1), "CPU curve temperatures", &mut warnings);
+    let gpu_curve_temps = read_or_warn(read_curve_temps(bus, 2), "GPU curve temperatures", &mut warnings);
 
     Ok(Snapshot {
         abi: bus.abi(),
@@ -255,18 +263,14 @@ pub fn read_wmi_version<B: EcBus>(bus: &mut B) -> Result<(u8, u8)> {
     ))
 }
 
-/// `Get_EC` → EC firmware version/date string (bytes 2..30, UTF-8).
+/// `Get_EC` → EC firmware string at raw bytes 2..30, excluding the reply flag.
 pub fn read_ec_string<B: EcBus>(bus: &mut B) -> Result<String> {
     let out = bus.call_bare(Method::GetEc)?;
-    if out.len() < 30 {
+    let Some(text) = out.get(1..29) else {
         return Ok(String::new());
-    }
-    let end = out[2..30]
-        .iter()
-        .position(|b| *b == 0)
-        .map(|p| p + 2)
-        .unwrap_or(30);
-    Ok(String::from_utf8_lossy(&out[2..end]).trim().to_string())
+    };
+    let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+    Ok(String::from_utf8_lossy(&text[..end]).trim().to_string())
 }
 
 /// Every `Get_*` block declared by the ABI, dumped verbatim.

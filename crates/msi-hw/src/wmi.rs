@@ -37,7 +37,7 @@ use windows::Win32::System::Com::{
     SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
@@ -46,7 +46,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE,
+    WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE,
     WBEM_GENERIC_FLAG_TYPE,
 };
 
@@ -146,7 +146,7 @@ impl Session {
                 &BSTR::from(""),
                 &BSTR::from(""),
                 &BSTR::from(""),
-                0,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
                 &BSTR::from(""),
                 None,
             )
@@ -438,15 +438,16 @@ fn discover_instance(session: &Session) -> InstanceSource {
 
 /// Live connection to `root\WMI` → `MSI_ACPI`.
 pub struct WmiAcpi {
-    session: Session,
     class: IWbemClassObject,
-    package32: IWbemClassObject,
-    package64: IWbemClassObject,
+    package32: Option<IWbemClassObject>,
+    package64: Option<IWbemClassObject>,
     /// `BSTR` form of `instance.path()`, handed to `ExecMethod`.
     instance_path: BSTR,
     instance: InstanceSource,
     abi: Abi,
     wmi_version: (u8, u8),
+    // Drop the class proxies before releasing the COM apartment owned by Session.
+    session: Session,
 }
 
 impl WmiAcpi {
@@ -459,8 +460,6 @@ impl WmiAcpi {
         let session = Session::open(WMI_NAMESPACE)?;
 
         let class = session.class("MSI_ACPI")?;
-        let package32 = session.class(PACKAGE_32)?;
-        let package64 = session.class(PACKAGE_64)?;
 
         // Discovery, not a hardcoded path: the firmware's instance name varies.
         let instance = discover_instance(&session);
@@ -469,8 +468,8 @@ impl WmiAcpi {
         let mut acpi = WmiAcpi {
             session,
             class,
-            package32,
-            package64,
+            package32: None,
+            package64: None,
             instance_path,
             instance,
             abi: Abi::Legacy,
@@ -480,8 +479,9 @@ impl WmiAcpi {
         // Handshake: Get_WMI takes no in-parameter block. This is the first call
         // that needs administrator.
         let bytes = acpi.invoke_raw(Method::GetWmi, None, WmiStep::Handshake)?;
-        let major = bytes.first().copied().unwrap_or(0);
-        let minor = bytes.get(1).copied().unwrap_or(0);
+        let (major, minor) = crate::wire::wmi_version(&bytes).map_err(|e| {
+            WmiError::new(WmiStep::Handshake, WBEM_E_FAILED, format!("Get_WMI reply: {e}"))
+        })?;
         acpi.wmi_version = (major, minor);
         acpi.abi = Abi::from_major(major, minor);
         Ok(acpi)
@@ -502,19 +502,6 @@ impl WmiAcpi {
         &self.instance
     }
 
-    /// Build the embedded parameter object for this ABI.
-    fn package(&self, len: usize) -> &IWbemClassObject {
-        // Kept exactly as shipped: the vendor sizes the package from the caller's
-        // buffer, and a payload above 31 bytes never fits next to the parameter
-        // byte, whatever the ABI says.
-        let use_64 = self.abi == Abi::V3 && len > 32 || len > 32;
-        if use_64 {
-            &self.package64
-        } else {
-            &self.package32
-        }
-    }
-
     #[allow(unsafe_code)]
     fn invoke_raw(
         &mut self,
@@ -522,75 +509,63 @@ impl WmiAcpi {
         payload: Option<&[u8]>,
         step: WmiStep,
     ) -> core::result::Result<Vec<u8>, WmiError> {
-        let name = method.name();
+        let name = crate::wire::method_name(self.abi, method);
         let wname = wide(name);
 
-        let mut in_sig: Option<IWbemClassObject> = None;
-        let mut out_sig: Option<IWbemClassObject> = None;
-        // SAFETY: `wname` outlives the call; both out-pointers are valid.
-        unsafe {
-            self.class
-                .GetMethod(PCWSTR::from_raw(wname.as_ptr()), 0, &mut in_sig, &mut out_sig)
-        }
-        .map_err(|e| wmi_err(step, format!("GetMethod({name})"), &e))?;
-
-        let in_sig = in_sig.ok_or_else(|| {
-            WmiError::new(
-                step,
-                WBEM_E_INVALID_METHOD,
-                format!("GetMethod({name}) -> no in-parameter signature"),
-            )
-        })?;
-        // SAFETY: plain factory call on a valid class object.
-        let in_params = unsafe { in_sig.SpawnInstance(0) }
-            .map_err(|e| wmi_err(step, format!("SpawnInstance(in, {name})"), &e))?;
-
-        if let Some(payload) = payload {
-            let len = payload.len().max(1);
-            let package = self.package(len);
+        let in_params = if let Some(payload) = payload {
+            let mut in_sig = None;
+            let mut out_sig = None;
+            // SAFETY: the name and signature out-pointers are valid for the call.
+            unsafe {
+                self.class.GetMethod(PCWSTR::from_raw(wname.as_ptr()), 0, &mut in_sig, &mut out_sig)
+            }
+            .map_err(|e| wmi_err(step, format!("GetMethod({name})"), &e))?;
+            let in_sig = in_sig.ok_or_else(|| {
+                WmiError::new(step, WBEM_E_INVALID_METHOD, format!("GetMethod({name}) -> no in-parameter signature"))
+            })?;
+            // SAFETY: plain factory call on a valid class object.
+            let in_params = unsafe { in_sig.SpawnInstance(0) }
+                .map_err(|e| wmi_err(step, format!("SpawnInstance(in, {name})"), &e))?;
+            let (cached, class_name) = if payload.len() > 32 {
+                (&mut self.package64, PACKAGE_64)
+            } else {
+                (&mut self.package32, PACKAGE_32)
+            };
+            let package = match cached {
+                Some(class) => class,
+                None => cached.insert(self.session.class(class_name)?),
+            };
             // SAFETY: factory call on a valid class object.
             let pkg = unsafe { package.SpawnInstance(0) }
                 .map_err(|e| wmi_err(step, format!("SpawnInstance(package, {name})"), &e))?;
             // `Bytes` must be VT_ARRAY|VT_UI1 sized to the ABI's fixed block.
-            let sa = make_safearray(payload, step)?;
-            let var = array_variant(sa);
-            let wbytes = wide("Bytes");
-            // SAFETY: `pkg` is a freshly spawned instance and `var` a well-formed
-            // array variant; the reference is leaked on purpose below.
-            unsafe {
-                pkg.Put(PCWSTR::from_raw(wbytes.as_ptr()), 0, &var, 0)
-                    .map_err(|e| wmi_err(step, format!("Put(Bytes, {name})"), &e))?;
-                // Ownership transfer for embedded objects is not guaranteed by the
-                // COM contract; leaking this reference is preferable to a double
-                // release. Same behaviour as the vendor code path and as shipped.
-                core::mem::forget(var);
-            }
+            let var = make_safearray(payload, step)?;
+            // SAFETY: Put copies the array; `var` retains ownership.
+            unsafe { pkg.Put(windows::core::w!("Bytes"), 0, &var.0, 0) }
+                .map_err(|e| wmi_err(step, format!("Put(Bytes, {name})"), &e))?;
 
             let unknown: windows::core::IUnknown = pkg
                 .cast()
                 .map_err(|e| wmi_err(step, format!("cast(Package -> IUnknown, {name})"), &e))?;
-            let var_data = unknown_variant(unknown);
-            let wdata = wide("Data");
-            // SAFETY: `in_params` is a valid instance object; leaked on purpose,
-            // see above.
-            unsafe {
-                in_params
-                    .Put(PCWSTR::from_raw(wdata.as_ptr()), 0, &var_data, 0)
-                    .map_err(|e| wmi_err(step, format!("Put(Data, {name})"), &e))?;
-                core::mem::forget(var_data);
-            }
-        }
+            let var_data = OwnedVariant(unknown_variant(unknown));
+            // SAFETY: WMI copies the embedded object and the caller clears its VARIANT.
+            unsafe { in_params.Put(windows::core::w!("Data"), 0, &var_data.0, 0) }
+                .map_err(|e| wmi_err(step, format!("Put(Data, {name})"), &e))?;
+            Some(in_params)
+        } else {
+            None
+        };
 
         let mut out: Option<IWbemClassObject> = None;
         // SAFETY: the discovered instance path and the method name are valid BSTRs,
-        // `in_params` is a live instance and `out` is a valid out-pointer.
+        // `in_params` is a live instance or null for a bare method, and `out` is a valid out-pointer.
         unsafe {
             self.session.services().ExecMethod(
                 &self.instance_path,
                 &BSTR::from(name),
                 WBEM_FLAG_RETURN_WBEM_COMPLETE as WBEM_GENERIC_FLAG_TYPE,
                 None,
-                &in_params,
+                in_params.as_ref(),
                 Some(&mut out),
                 None,
             )
@@ -647,7 +622,7 @@ impl EcBus for WmiAcpi {
 
 /// `SafeArrayCreateVector(VT_UI1)` over `data`. The caller owns the array.
 #[allow(unsafe_code)]
-fn make_safearray(data: &[u8], step: WmiStep) -> core::result::Result<*mut SAFEARRAY, WmiError> {
+fn make_safearray(data: &[u8], step: WmiStep) -> core::result::Result<OwnedVariant, WmiError> {
     // SAFETY: standard SAFEARRAY creation; the raw pointer is returned to the
     // caller, which wraps it in a VARIANT and hands it to `Put`.
     unsafe {
@@ -659,12 +634,24 @@ fn make_safearray(data: &[u8], step: WmiStep) -> core::result::Result<*mut SAFEA
                 "SafeArrayCreateVector(VT_UI1) returned null",
             ));
         }
+        let variant = OwnedVariant(array_variant(sa));
         let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
         SafeArrayAccessData(sa, &mut ptr)
             .map_err(|e| wmi_err(step, "SafeArrayAccessData", &e))?;
         core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
         SafeArrayUnaccessData(sa).map_err(|e| wmi_err(step, "SafeArrayUnaccessData", &e))?;
-        Ok(sa)
+        Ok(variant)
+    }
+}
+
+#[derive(Default)]
+struct OwnedVariant(VARIANT);
+
+impl Drop for OwnedVariant {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns the value and it is not cleared anywhere else.
+        let _ = unsafe { VariantClear(&mut self.0) };
     }
 }
 
@@ -707,15 +694,21 @@ fn copy_safearray(sa: *mut SAFEARRAY, step: WmiStep) -> core::result::Result<Vec
     // SAFETY: bounds and element type are validated by the OleAut32 accessors; the
     // array belongs to the variant the caller is about to clear.
     unsafe {
+        if SafeArrayGetDim(sa) != 1 {
+            return Err(WmiError::new(step, WBEM_E_FAILED, "expected a one-dimensional byte SAFEARRAY"));
+        }
         let lbound =
             SafeArrayGetLBound(sa, 1).map_err(|e| wmi_err(step, "SafeArrayGetLBound", &e))?;
         let ubound =
             SafeArrayGetUBound(sa, 1).map_err(|e| wmi_err(step, "SafeArrayGetUBound", &e))?;
-        let count = (ubound - lbound + 1).max(0) as usize;
+        let count = (i64::from(ubound) - i64::from(lbound) + 1).max(0) as usize;
+        if count > crate::wire::PACKAGE64 {
+            return Err(WmiError::new(step, WBEM_E_FAILED, format!("oversized ACPI reply ({count} bytes)")));
+        }
+        let mut out = vec![0u8; count];
         let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
         SafeArrayAccessData(sa, &mut ptr)
             .map_err(|e| wmi_err(step, "SafeArrayAccessData", &e))?;
-        let mut out = vec![0u8; count];
         if count > 0 && !ptr.is_null() {
             core::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), count);
         }
@@ -732,25 +725,20 @@ fn extract_bytes(
     method: &str,
 ) -> core::result::Result<Vec<u8>, WmiError> {
     let wdata = wide("Data");
-    let mut var = VARIANT::default();
+    let mut var = OwnedVariant::default();
     // SAFETY: valid property name and a default (VT_EMPTY) variant out-pointer.
     unsafe {
         out.Get(
             PCWSTR::from_raw(wdata.as_ptr()),
             0,
-            &mut var,
+            &mut var.0,
             Some(core::ptr::null_mut()),
             Some(core::ptr::null_mut()),
         )
     }
     .map_err(|e| wmi_err(step, format!("Get(Data, {method})"), &e))?;
 
-    let object = variant_object(&var);
-    // SAFETY: `var` was filled by `Get`; the embedded object was cloned out above,
-    // so clearing does not invalidate it.
-    unsafe {
-        let _ = VariantClear(&mut var);
-    }
+    let object = variant_object(&var.0);
     let Some(unknown) = object else {
         return Err(WmiError::new(
             step,
@@ -763,13 +751,13 @@ fn extract_bytes(
         .map_err(|e| wmi_err(step, format!("cast(Data -> IWbemClassObject, {method})"), &e))?;
 
     let wbytes = wide("Bytes");
-    let mut var2 = VARIANT::default();
+    let mut var2 = OwnedVariant::default();
     // SAFETY: as above.
     unsafe {
         data.Get(
             PCWSTR::from_raw(wbytes.as_ptr()),
             0,
-            &mut var2,
+            &mut var2.0,
             Some(core::ptr::null_mut()),
             Some(core::ptr::null_mut()),
         )
@@ -778,21 +766,18 @@ fn extract_bytes(
 
     // SAFETY: the SAFEARRAY belongs to the variant; the bytes are copied before the
     // variant is cleared.
-    let bytes = unsafe {
-        let inner: &VARIANT_0_0 = &*var2.Anonymous.Anonymous;
+    unsafe {
+        let inner: &VARIANT_0_0 = &*var2.0.Anonymous.Anonymous;
+        if inner.vt != varenum_or(VT_ARRAY, VT_UI1) {
+            return Err(WmiError::new(step, WBEM_E_FAILED, format!("Get(Bytes, {method}) is not a byte SAFEARRAY")));
+        }
         let sa = inner.Anonymous.parray;
         if sa.is_null() {
-            Ok(Vec::new())
+            Err(WmiError::new(step, WBEM_E_FAILED, format!("Get(Bytes, {method}) returned a null SAFEARRAY")))
         } else {
             copy_safearray(sa, step)
         }
-    };
-    // SAFETY: `var2` was filled by `Get` and owns the array; clearing releases it
-    // once, after the copy.
-    unsafe {
-        let _ = VariantClear(&mut var2);
     }
-    bytes
 }
 
 /// Unused helper kept for completeness: convert a VARIANT_BOOL to bool.

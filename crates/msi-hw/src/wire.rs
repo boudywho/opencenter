@@ -13,13 +13,24 @@
 //!   result.Data = out_data[1..];                    // payload
 //! ```
 
-use crate::error::{Error, Result};
+use crate::error::{Abi, Error, Result};
 use crate::regs::Method;
 
 /// `Package_32.Bytes` length.
 pub const PACKAGE32: usize = 32;
 /// `Package_64.Bytes` length.
 pub const PACKAGE64: usize = 80;
+
+/// ABI 3 uses larger result blocks for these methods; its getters still pass
+/// their index through `Package_32` (WmiAcpiLib2.ExecuteWmiMethod_Merged).
+pub fn method_name(abi: Abi, method: Method) -> &'static str {
+    match (abi, method) {
+        (Abi::V3, Method::GetBios) => "Get_BIOS_64",
+        (Abi::V3, Method::GetSmbus) => "Get_SMBUS_64",
+        (Abi::V3, Method::GetThermal) => "Get_Thermal_64",
+        _ => method.name(),
+    }
+}
 
 /// `true` when the request must travel in a `Package_64`.
 ///
@@ -77,6 +88,18 @@ pub fn split_reply(method: Method, reply: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
+}
+
+/// Decode the flagged reply from the parameterless `Get_WMI` handshake.
+pub fn wmi_version(reply: &[u8]) -> Result<(u8, u8)> {
+    let data = split_reply(Method::GetWmi, reply)?;
+    let [major, minor, ..] = data.as_slice() else {
+        return Err(Error::ShortBlock { method: Method::GetWmi.name(), expected: 2, got: data.len() });
+    };
+    if Abi::from_major(*major, *minor) == Abi::Legacy {
+        return Err(Error::LegacyAbiRequired);
+    }
+    Ok((*major, *minor))
 }
 
 /// Which package class a method uses, for logging.

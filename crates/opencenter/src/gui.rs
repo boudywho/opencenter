@@ -62,19 +62,25 @@ pub fn run() -> Result<(), String> {
     let minimized = std::env::args().any(|a| a == "--minimized") || settings.start_minimized;
 
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::DX12,
+            // Hardware adapters first; the Windows software adapter is eligible too.
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_size.0, settings.window_size.1])
             .with_min_inner_size([640.0, 520.0])
-            .with_title("OpenCenter")
-            .with_visible(!minimized),
+            .with_title("OpenCenter"),
         ..Default::default()
     };
     eframe::run_native(
         "OpenCenter",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, settings)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, settings, minimized)))),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("Direct3D 12 window startup failed: {e}"))
 }
 
 struct App {
@@ -89,8 +95,11 @@ struct App {
     allow_writes: bool,
     status: Option<msi_hw::telemetry::Snapshot>,
     error: Option<String>,
+    sample_error: Option<String>,
     message: String,
     last_message_at: f64,
+    frame_time: f64,
+    hide_on_start: Option<std::sync::mpsc::Receiver<bool>>,
 
     history: History,
     started: f64,
@@ -116,18 +125,22 @@ struct App {
     confirm_gpu: bool,
     show_probe: bool,
     probe_text: String,
-    prereq_text: Option<String>,
+    repair_result: Option<std::sync::mpsc::Receiver<Vec<msi_hw::prereq::RepairOutcome>>>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings, minimized: bool) -> App {
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let adapter = render_state.adapter.get_info();
+            crate::diaglog::log(format!("graphics: {:?} / {:?} / {}", adapter.backend, adapter.device_type, adapter.name));
+        }
         crate::diaglog::log(format!(
             "start {} pid={} args={:?}",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             std::env::args().skip(1).collect::<Vec<_>>()
         ));
-        tray::spawn();
+        let tray_ready = tray::spawn(cc.egui_ctx.clone());
 
         // Slightly larger default font in a hardware panel is easier to read at a glance.
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -142,7 +155,7 @@ impl App {
         let model = capability::detect(&table, &[]);
 
         let open = backend::open();
-        let fan_index = settings.last_fan_index.clamp(1, 3);
+        let fan_index = settings.last_fan_index.clamp(1, 2);
         let mut app = App {
             hw: open.hardware,
             kind: open.kind,
@@ -153,8 +166,11 @@ impl App {
             allow_writes: false,
             status: None,
             error: None,
+            sample_error: None,
             message: String::new(),
             last_message_at: -100.0,
+            frame_time: 0.0,
+            hide_on_start: minimized.then_some(tray_ready),
             history: History::new(HISTORY_SECS),
             started: 0.0,
             last_sample: -10.0,
@@ -175,7 +191,7 @@ impl App {
             confirm_gpu: false,
             show_probe: false,
             probe_text: String::new(),
-            prereq_text: None,
+            repair_result: None,
             settings,
         };
         crate::diaglog::log(format!(
@@ -190,21 +206,26 @@ impl App {
 
     /// Fan count for *display*.
     ///
-    /// Measured first (what the tachometers answered), then an explicit user override,
-    /// then the model table. It never invents a number: `None` means "not known yet",
-    /// which the UI renders as such rather than claiming a fan count.
+    /// Honor the explicit override, then the model table, then live tach signals.
     fn fan_count(&self) -> Option<u8> {
-        if let Some(n) = self.measured_fans.filter(|n| *n > 0) {
-            return Some(n);
-        }
         self.settings
             .fan_count_override
             .or(self.model.fan_count)
+            .or(self.measured_fans.filter(|n| *n > 0))
             .map(|n| n.clamp(1, 4))
     }
 
     fn read_autostart(&self) -> Option<bool> {
-        Some(crate::task::is_enabled())
+        crate::task::is_enabled().inspect_err(|e| crate::diaglog::log(format!("Task Scheduler: {e}"))).ok()
+    }
+
+    fn fan_count_label(&self) -> String {
+        match self.fan_count() {
+            Some(n) if self.settings.fan_count_override.is_some() => format!("{n} (override)"),
+            Some(n) if self.model.fan_count.is_some() => format!("{n} (model table)"),
+            Some(n) => format!("{n} tach signal(s)"),
+            None => "unknown".into(),
+        }
     }
 
     fn set_autostart(&mut self, want: bool) {
@@ -231,7 +252,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!("scheduled task: {e}"));
-                self.autostart = Some(crate::task::is_enabled());
+                self.autostart = self.read_autostart();
             }
         }
     }
@@ -242,19 +263,13 @@ impl App {
         } else {
             Mode::DryRun
         };
-        if self.hw.mode() != m {
-            let bus = std::mem::replace(
-                self.hw.bus_mut(),
-                Box::new(msi_hw::Unavailable::new("mode switch")) as Box<dyn EcBus>,
-            );
-            self.hw = Hardware::new(bus, m);
-        }
+        self.hw.set_mode(m);
         m
     }
 
     fn notify(&mut self, text: impl Into<String>) {
         self.message = text.into();
-        self.last_message_at = self.started;
+        self.last_message_at = self.frame_time;
     }
 
     fn refresh(&mut self, now: f64) {
@@ -268,16 +283,24 @@ impl App {
                 if s.fan_presence.count > 0 {
                     self.measured_fans = Some(s.fan_presence.count);
                 }
-                self.pl1 = s.power.pl1 as u16;
-                self.pl2 = s.power.pl2 as u16;
-                self.boost = s.power.dynamic_boost_watts();
-                self.thermal = s.power.thermal_target;
-                self.charge_pct = s.charge.percent.clamp(50, 100);
-                self.charge_on = s.charge.enabled;
-                self.kbd_level = s.keyboard.level;
-                self.kbd_on = s.keyboard.enabled;
-                if let Some(f) = s.fans.iter().find(|f| f.index == self.fan_index) {
-                    self.curve = f.points();
+                if self.status.is_none() || self.tab != Tab::Power {
+                    self.pl1 = s.power.pl1.into();
+                    self.pl2 = s.power.pl2.into();
+                    self.boost = s.power.dynamic_boost_watts();
+                    self.thermal = s.power.thermal_target;
+                }
+                if self.status.is_none() || self.tab != Tab::Battery {
+                    self.charge_pct = s.charge.percent.clamp(50, 100);
+                    self.charge_on = s.charge.enabled;
+                }
+                if self.status.is_none() || self.tab != Tab::Input {
+                    self.kbd_level = s.keyboard.level;
+                    self.kbd_on = s.keyboard.enabled;
+                }
+                if self.status.is_none() || self.tab != Tab::Cooling {
+                    if let Some(f) = s.fans.iter().find(|f| f.index == self.fan_index) {
+                        self.curve = f.points();
+                    }
                 }
 
                 let load = match (self.cpu_prev, cpu::sample()) {
@@ -303,10 +326,33 @@ impl App {
                 }
                 tray::set_tooltip(&tray_text(&s));
                 self.status = Some(s);
-                self.error = None;
+                self.sample_error = None;
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => {
+                self.sample_error = Some(e.to_string());
+                self.allow_writes = false;
+                self.confirm_gpu = false;
+                self.hw.set_mode(Mode::DryRun);
+                tray::set_tooltip("OpenCenter — telemetry unavailable");
+            }
         }
+    }
+
+    fn reconnect(&mut self, now: f64) {
+        let opened = backend::open();
+        self.hw = opened.hardware;
+        self.kind = opened.kind;
+        self.attempts = opened.attempts;
+        self.open_error = opened.error;
+        self.allow_writes = false;
+        self.confirm_gpu = false;
+        self.status = None;
+        self.measured_fans = None;
+        self.refresh(now);
+    }
+
+    fn has_reading(&self, name: &str) -> bool {
+        self.status.as_ref().is_some_and(|snapshot| snapshot.has_reading(name))
     }
 
     fn report(&mut self, r: Result<WriteReport, Error>) {
@@ -348,10 +394,7 @@ impl App {
         text.push_str(&format!("model     : {}\n", self.model.product_name));
         text.push_str(&format!(
             "fans      : {}\n\n",
-            match self.fan_count() {
-                Some(n) => format!("{n} (measured)"),
-                None => "unknown".to_string(),
-            }
+            self.fan_count_label(),
         ));
 
         text.push_str(&msi_hw::prereq::render_text(&msi_hw::prereq::check()));
@@ -390,8 +433,6 @@ impl App {
         if size.x >= 480.0 && size.y >= 400.0 {
             self.settings.window_size = (size.x, size.y);
         }
-        self.settings.start_minimized = std::env::args().any(|a| a == "--minimized")
-            || self.settings.start_minimized;
         let _ = self.settings.save();
     }
 }
@@ -463,18 +504,52 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        self.frame_time = now;
+        if ctx.frame_nr() > 0 {
+            if let Some(ready) = &self.hide_on_start {
+                match ready.try_recv() {
+                    Ok(added) => {
+                        self.hide_on_start = None;
+                        if added {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.hide_on_start = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
         if self.started == 0.0 {
             self.started = now;
         }
-        let elapsed = (now - self.started) as f64;
+        let elapsed = now - self.started;
+        if let Some(result) = &self.repair_result {
+            match result.try_recv() {
+                Ok(outcomes) => {
+                    self.repair_result = None;
+                    self.reconnect(elapsed);
+                    let details = outcomes.into_iter().map(|outcome| {
+                        crate::diaglog::log(format!("repair {}: {}", outcome.id, outcome.detail));
+                        outcome.detail
+                    }).collect::<Vec<_>>().join("\n");
+                    let transport = self.kind.label();
+                    self.notify(if details.is_empty() { transport } else { format!("{details}\n{transport}") });
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.repair_result = None;
+                    self.error = Some("WMI repair worker exited unexpectedly".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let period = self.settings.poll_secs.clamp(1, 10) as f64;
         if now - self.last_sample >= period {
             self.last_sample = now;
             self.refresh(elapsed);
-            ctx.request_repaint_after(std::time::Duration::from_millis(
-                (period * 1000.0) as u64 / 2,
-            ));
         }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            (self.last_sample + period - now).max(0.001),
+        ));
         // Fade transient messages after ~12 s.
         if !self.message.is_empty() && now - self.last_message_at > 12.0 {
             self.message.clear();
@@ -495,7 +570,10 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .checkbox(&mut self.allow_writes, "Allow writes")
+                        .add_enabled(
+                            self.kind.is_hardware() && self.elevation.elevated && self.sample_error.is_none(),
+                            egui::Checkbox::new(&mut self.allow_writes, "Allow writes"),
+                        )
                         .on_hover_text(
                             "Off = every change is only printed as the EC write it would \
                              perform. On = the write is sent and read back for verification.",
@@ -520,12 +598,7 @@ impl eframe::App for App {
                             ),
                         );
                         ui.label(self.elevation.note);
-                        if ui.button("Restart as administrator").clicked() {
-                            match elevation::relaunch_elevated() {
-                                Ok(()) => std::process::exit(0),
-                                Err(e) => self.error = Some(format!("elevation: {e}")),
-                            }
-                        }
+                        ui.label("Close this window and launch OpenCenter as administrator.");
                     });
                 }
                 if let Some(err) = self.open_error.clone() {
@@ -554,15 +627,13 @@ impl eframe::App for App {
                 } else {
                     self.model.product_name.clone()
                 };
-                let fans = match self.fan_count() {
-                    Some(1) => "1 fan detected".to_string(),
-                    Some(n) => format!("{n} fans detected"),
-                    None => "fan count: measuring…".to_string(),
-                };
+                let fans = self.fan_count_label();
                 ui.small(format!("{model} · {fans}"));
                 ui.separator();
                 let (text, colour) = if let Some(e) = &self.error {
                     (format!("error: {e}"), Color32::from_rgb(230, 90, 80))
+                } else if let Some(e) = &self.sample_error {
+                    (format!("telemetry unavailable or stale: {e}"), Color32::from_rgb(230, 90, 80))
                 } else if !self.message.is_empty() {
                     (self.message.clone(), ui.visuals().text_color())
                 } else if self.allow_writes {
@@ -583,12 +654,19 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.tab {
                 Tab::Monitor => self.tab_monitor(ui),
-                Tab::Cooling => self.tab_cooling(ui),
-                Tab::Power => self.tab_power(ui),
-                Tab::Battery => self.tab_battery(ui),
-                Tab::Input => self.tab_input(ui),
-                Tab::Gpu => self.tab_gpu(ui),
                 Tab::Settings => self.tab_settings(ui),
+                tab => {
+                    ui.add_enabled_ui(self.kind.is_hardware() && self.sample_error.is_none(), |ui| {
+                        match tab {
+                            Tab::Cooling => self.tab_cooling(ui),
+                            Tab::Power => self.tab_power(ui),
+                            Tab::Battery => self.tab_battery(ui),
+                            Tab::Input => self.tab_input(ui),
+                            Tab::Gpu => self.tab_gpu(ui),
+                            _ => unreachable!(),
+                        }
+                    });
+                }
             }
         });
 
@@ -646,9 +724,7 @@ impl eframe::App for App {
                     if ui.button("Save diagnostics file…").clicked() {
                         match crate::diaglog::export(&self.probe_text) {
                             Ok(path) => {
-                                self.message =
-                                    format!("diagnostics written to {}", path.display());
-                                self.last_message_at = self.started;
+                                self.notify(format!("diagnostics written to {}", path.display()));
                             }
                             Err(e) => self.error = Some(format!("export failed: {e}")),
                         }
@@ -680,7 +756,7 @@ impl App {
                 s.temps.cpu_c,
                 s.temps.gpu_c,
                 self.history.latest().and_then(|x| x.cpu_load),
-                s.shift.profile.map(|p| p.name().to_string()),
+                s.shift.profile.filter(|_| s.has_reading("profile")).map(|p| p.name().to_string()),
             ),
             None => (None, None, None, None),
         };
@@ -813,31 +889,43 @@ impl App {
                         .default_open(true)
                         .show(ui, |ui| {
                             kv(ui, "EC firmware", if s.ec_firmware.is_empty() { "-" } else { &s.ec_firmware });
-                            kv(ui, "profile byte", format!("0x{:02X}", s.shift.raw));
-                            kv(ui, "PL1 / PL2", format!("{} W / {} W", s.power.pl1, s.power.pl2));
-                            kv(
-                                ui,
-                                "dynamic boost",
-                                format!(
-                                    "{} W ({})",
-                                    s.power.dynamic_boost_watts(),
-                                    if s.power.dynamic_boost_enabled() { "on" } else { "off" }
-                                ),
-                            );
-                            kv(ui, "thermal target", format!("{} °C", s.power.thermal_target));
-                            kv(
-                                ui,
-                                "charge ceiling",
-                                format!(
-                                    "{}% ({})",
-                                    s.charge.percent,
-                                    if s.charge.enabled { "enabled" } else { "disabled" }
-                                ),
-                            );
-                            kv(ui, "cooler boost", s.cooler_boost.enabled.to_string());
-                            kv(ui, "custom curve", s.custom_curve.to_string());
-                            kv(ui, "curve temps CPU", format!("{:?}", s.cpu_curve_temps));
-                            kv(ui, "curve temps GPU", format!("{:?}", s.gpu_curve_temps));
+                            if s.has_reading("profile") {
+                                kv(ui, "profile byte", format!("0x{:02X}", s.shift.raw));
+                            }
+                            if s.has_reading("power limits") {
+                                kv(ui, "PL1 / PL2", format!("{} W / {} W", s.power.pl1, s.power.pl2));
+                                kv(
+                                    ui,
+                                    "dynamic boost",
+                                    format!(
+                                        "{} W ({})",
+                                        s.power.dynamic_boost_watts(),
+                                        if s.power.dynamic_boost_enabled() { "on" } else { "off" }
+                                    ),
+                                );
+                                kv(ui, "thermal target", format!("{} °C", s.power.thermal_target));
+                            }
+                            if s.has_reading("charge ceiling") {
+                                kv(
+                                    ui,
+                                    "charge ceiling",
+                                    format!(
+                                        "{}% ({})",
+                                        s.charge.percent,
+                                        if s.charge.enabled { "enabled" } else { "disabled" }
+                                    ),
+                                );
+                            }
+                            for (name, value) in [
+                                ("cooler boost", s.cooler_boost.enabled.to_string()),
+                                ("custom curve", s.custom_curve.to_string()),
+                                ("CPU curve temperatures", format!("{:?}", s.cpu_curve_temps)),
+                                ("GPU curve temperatures", format!("{:?}", s.gpu_curve_temps)),
+                            ] {
+                                if s.has_reading(name) {
+                                    kv(ui, name, value);
+                                }
+                            }
                             if let Some(os) = s.os_battery {
                                 kv(
                                     ui,
@@ -860,6 +948,10 @@ impl App {
                 .unwrap_or(false);
             let mut want_cb = cb_on;
             section(ui, "Cooler Boost", |ui| {
+                if !self.has_reading("cooler boost") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
                 ui.label(
                     "Forces both fans to maximum. Writes bit 7 of EC 0x98 and leaves the \
                      other bits untouched.",
@@ -880,7 +972,7 @@ impl App {
                      tool does not drive.",
                 );
                 ui.horizontal(|ui| {
-                    for i in 1..=3u8 {
+                    for i in 1..=2u8 {
                         if ui
                             .selectable_label(self.fan_index == i, format!("fan {i}"))
                             .clicked()
@@ -895,20 +987,23 @@ impl App {
                             }
                         }
                     }
-                    let custom = self.status.as_ref().map(|s| s.custom_curve).unwrap_or(false);
+                    let custom = self.status.as_ref().filter(|s| s.has_reading("custom curve")).map(|s| s.custom_curve);
                     ui.separator();
-                    ui.small(if custom {
-                        "custom curve active (EC 0xD4 bit7 = 1)"
-                    } else {
-                        "EC curve active (EC 0xD4 bit7 = 0)"
+                    ui.small(match custom {
+                        Some(true) => "custom curve active (EC 0xD4 bit7 = 1)",
+                        Some(false) => "EC curve active (EC 0xD4 bit7 = 0)",
+                        None => "curve mode unavailable",
                     });
                 });
 
-                let temps = if self.fan_index == 1 {
-                    self.status.as_ref().map(|s| s.cpu_curve_temps).unwrap_or([0; 6])
-                } else {
-                    self.status.as_ref().map(|s| s.gpu_curve_temps).unwrap_or([0; 6])
-                };
+                let curve_readable = self.status.as_ref().is_some_and(|s| s.fans.iter().any(|f| f.index == self.fan_index));
+                let temps = self.status.as_ref().and_then(|s| {
+                    if self.fan_index == 1 {
+                        s.has_reading("CPU curve temperatures").then_some(s.cpu_curve_temps)
+                    } else {
+                        s.has_reading("GPU curve temperatures").then_some(s.gpu_curve_temps)
+                    }
+                });
 
                 for i in 0..regs::limits::FAN_CURVE_POINTS {
                     ui.horizontal(|ui| {
@@ -916,21 +1011,23 @@ impl App {
                         ui.add(
                             egui::Slider::new(&mut self.curve[i], 0..=100).suffix(" %"),
                         );
-                        ui.small(format!("@ {} °C", temps[i]));
+                        if let Some(temps) = temps {
+                            ui.small(format!("@ {} °C", temps[i]));
+                        }
                     });
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Apply curve").clicked() {
+                    if ui.add_enabled(curve_readable && self.has_reading("custom curve"), egui::Button::new("Apply curve")).clicked() {
                         let idx = self.fan_index;
                         let curve = self.curve;
                         let r = self.hw.set_fan_curve(idx, &curve);
                         self.report(r);
                     }
-                    if ui.button("Back to EC curve").clicked() {
+                    if ui.add_enabled(self.has_reading("custom curve"), egui::Button::new("Back to EC curve")).clicked() {
                         let r = self.hw.restore_auto_curve();
                         self.report(r);
                     }
-                    if ui.button("Reload from EC").clicked() {
+                    if ui.add_enabled(curve_readable, egui::Button::new("Reload from EC")).clicked() {
                         let idx = self.fan_index;
                         if let Some(s) = &self.status {
                             if let Some(f) = s.fans.iter().find(|f| f.index == idx) {
@@ -1002,7 +1099,15 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let current = self.status.as_ref().and_then(|s| s.shift.profile);
             section(ui, "Performance profile", |ui| {
-                ui.label("Writes EC 0xD2 as 0xC0 | code, preserving the capability bits.");
+                if !self.has_reading("profile") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
+                if !self.status.as_ref().is_some_and(|s| s.shift.capable) {
+                    ui.label("Firmware does not advertise Shift profiles.");
+                    return;
+                }
+                ui.label("Activates the selected Shift profile (EC 0xD2).");
                 ui.horizontal_wrapped(|ui| {
                     for p in profile::Profile::ALL {
                         let label = match p {
@@ -1030,6 +1135,10 @@ impl App {
             });
 
             section(ui, "Power limits", |ui| {
+                if !self.has_reading("power limits") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
                 ui.label(
                     "PL1 is lowered first, PL2 written, then PL1 raised — the same order the \
                      vendor uses so the EC never sees an impossible pair.",
@@ -1059,6 +1168,10 @@ impl App {
             });
 
             section(ui, "Dynamic boost & thermal target", |ui| {
+                if !self.has_reading("power limits") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
                 ui.add(
                     egui::Slider::new(&mut self.boost, 0..=regs::limits::DYNAMIC_BOOST_MAX_W)
                         .text("dynamic boost (W)"),
@@ -1088,6 +1201,10 @@ impl App {
     fn tab_battery(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Charge ceiling", |ui| {
+                if !self.has_reading("charge ceiling") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
                 ui.label(
                     "EC 0xD7: bits 6:0 hold the ceiling in percent, bit 7 enables it. \
                      The vendor's own calibration tool documents 0x64 = 100 %, 0x50 = 80 %, \
@@ -1123,7 +1240,7 @@ impl App {
                     kv(ui, "charging", os.charging.to_string());
                 });
             }
-            if let Some(s) = &self.status {
+            if let Some(s) = self.status.as_ref().filter(|s| s.has_reading("charge ceiling")) {
                 section(ui, "EC view", |ui| {
                     kv(
                         ui,
@@ -1143,6 +1260,10 @@ impl App {
     fn tab_input(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Keyboard backlight", |ui| {
+                if !self.has_reading("keyboard backlight") {
+                    ui.label("Unavailable on this hardware connection.");
+                    return;
+                }
                 ui.label("EC 0xD3: bit 7 on/off, bits 6:0 level.");
                 ui.add(
                     egui::Slider::new(&mut self.kbd_level, 0..=regs::limits::BACKLIGHT_LEVEL_MAX)
@@ -1234,9 +1355,11 @@ impl App {
                     self.set_autostart(on);
                 }
                 ui.small(
-                    "Registered as a logon task with highest privileges, so it starts \
-                     elevated without a UAC prompt.",
+                    "Starts at logon for the administrator account that enables it.",
                 );
+                if self.autostart.is_none() {
+                    ui.small("Task Scheduler status is unavailable; see Diagnostics for details.");
+                }
                 if ui
                     .checkbox(&mut self.settings.start_minimized, "Start minimised to the tray")
                     .changed()
@@ -1271,10 +1394,7 @@ impl App {
                 kv(
                     ui,
                     "fan count",
-                    match self.fan_count() {
-                        Some(n) => format!("{n} (measured)"),
-                        None => "unknown".to_string(),
-                    },
+                    self.fan_count_label(),
                 );
                 kv(
                     ui,
@@ -1295,29 +1415,18 @@ impl App {
                             r.is_healthy(),
                             r.problems.len()
                         ));
-                        self.prereq_text = Some(msi_hw::prereq::render_text(&r));
-                        self.probe_text = self.prereq_text.clone().unwrap_or_default();
+                        self.probe_text = msi_hw::prereq::render_text(&r);
                         self.show_probe = true;
                     }
-                    if ui.button("Repair").clicked() {
-                        let r = msi_hw::prereq::check();
-                        let outcomes = msi_hw::prereq::repair(&r);
-                        let mut summary = String::new();
-                        for o in &outcomes {
-                            crate::diaglog::log(format!(
-                                "repair {}: ok={} {}",
-                                o.id, o.ok, o.detail
-                            ));
-                            summary.push_str(&format!(
-                                "{}: {}\n",
-                                if o.ok { "fixed" } else { "failed" },
-                                o.detail
-                            ));
-                        }
-                        if summary.is_empty() {
-                            summary = "nothing to repair — every check that can be fixed already passes".into();
-                        }
-                        self.notify(summary);
+                    if ui.add_enabled(self.repair_result.is_none(), egui::Button::new("Repair / reconnect")).clicked() {
+                        let (send, receive) = std::sync::mpsc::channel();
+                        let ctx = ui.ctx().clone();
+                        self.repair_result = Some(receive);
+                        self.notify("Checking the Windows WMI service…");
+                        std::thread::spawn(move || {
+                            let _ = send.send(msi_hw::prereq::repair(&msi_hw::prereq::check()));
+                            ctx.request_repaint();
+                        });
                     }
                     if ui.button("Dump raw ACPI blocks").clicked() {
                         let lines = self.hw.probe();
@@ -1328,10 +1437,7 @@ impl App {
                                 .map(|b| format!("{b:02X}"))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            text.push_str(&format!(
-                                "{name}({param})  {}\n",
-                                note.unwrap_or(hex)
-                            ));
+                            text.push_str(&format!("{name}({param})  {hex} {}\n", note.unwrap_or_default()));
                         }
                         self.probe_text = text;
                         self.show_probe = true;
@@ -1343,7 +1449,7 @@ impl App {
                         self.notify("status copied as JSON");
                     }
                 });
-                ui.small("Both are read-only.");
+                ui.small("Repair can start Windows Management Instrumentation and retry hardware detection.");
             });
 
             section(ui, "About", |ui| {
@@ -1383,6 +1489,7 @@ impl App {
 /// A message-only window on its own thread owns the icon; double-clicking restores the
 /// main window, and the tooltip shows live temperatures. No network, no extra crate.
 pub mod tray {
+    use eframe::egui;
     use core::sync::atomic::{AtomicIsize, Ordering};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -1475,8 +1582,9 @@ pub mod tray {
     }
 
     /// Create the tray icon on a background thread.
-    pub fn spawn() {
-        std::thread::spawn(|| {
+    pub fn spawn(ctx: egui::Context) -> std::sync::mpsc::Receiver<bool> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             // SAFETY: all Win32 calls below use live handles and valid pointers; the
             // thread owns the window for its whole lifetime.
             unsafe {
@@ -1523,9 +1631,12 @@ pub mod tray {
                     szTip: tip_array("OpenCenter"),
                     ..Default::default()
                 };
-                if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                let _ = send.send(added);
+                ctx.request_repaint();
+                if added {
                     let mut msg = core::mem::zeroed();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -1534,5 +1645,6 @@ pub mod tray {
                 TRAY_HWND.store(0, Ordering::Relaxed);
             }
         });
+        receive
     }
 }

@@ -46,6 +46,7 @@ mod cli;
 // Cross-platform: only the process spawn is Windows-specific, the command lines are
 // pure and tested everywhere.
 #[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+#[cfg(any(test, all(windows, feature = "gui")))]
 mod task;
 #[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
 mod diaglog;
@@ -75,28 +76,36 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     // Arguments are deliberately not interpreted here: `--version`/`--help`/verbs belong
     // to `opencenter-cli`. `gui::run` still looks for `--minimized` itself (autostart).
-    let instance = instance::acquire();
-    if let instance::Guard::AlreadyRunning = instance {
-        // The running copy was raised to the foreground; this process is done.
-        return ExitCode::SUCCESS;
+    use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    // SAFETY: this process only loads inbox runtime DLLs. Limit dynamic loads to System32.
+    if let Err(e) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        return startup_failed(&format!("Cannot configure Windows system DLL loading: {e}"));
     }
-
-    // Read the store before the window reads it again: a hand-edited `settings.ini` is
-    // clamped on the way in, so a bad value can never widen a limit at runtime.
-    let _settings = settings::Settings::load();
-
-    // One token query here, cached: the banner can then ask per frame for free.
-    let _elevated = elevation::is_elevated();
-
-    let result = gui::run();
-    drop(instance);
-    match result {
+    let _instance = match instance::acquire() {
+        Ok(instance::Guard::AlreadyRunning) => return ExitCode::SUCCESS,
+        Ok(first) => first,
+        Err(e) => return startup_failed(&format!("Cannot acquire the single-instance lock: {e}")),
+    };
+    diaglog::log(format!("starting OpenCenter {}", env!("CARGO_PKG_VERSION")));
+    match gui::run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            // No console in a release build; the message still reaches a debugger or a
-            // terminal when one is attached.
-            eprintln!("opencenter: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => startup_failed(&e),
     }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn startup_failed(error: &str) -> ExitCode {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    diaglog::log(format!("startup failed: {error}"));
+    let message: Vec<u16> = format!("OpenCenter could not open its window.\n\n{error}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the title and message are NUL-terminated and alive for the modal call.
+    unsafe {
+        MessageBoxW(None, PCWSTR(message.as_ptr()), w!("OpenCenter"), MB_OK | MB_ICONERROR);
+    }
+    ExitCode::FAILURE
 }

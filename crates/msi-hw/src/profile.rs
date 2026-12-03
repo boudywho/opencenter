@@ -109,7 +109,7 @@ impl Profile {
 }
 
 /// Decoded state of `EC 0xD2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShiftState {
     pub raw: u8,
     /// `false` when the low bits do not decode (BIOS wrote a value the app never does).
@@ -157,8 +157,11 @@ pub fn encode(profile: Profile, current: u8) -> u8 {
 ///
 /// Returns the byte that was (or, in dry-run, would be) written.
 pub fn write<B: EcBus>(bus: &mut B, profile: Profile) -> Result<u8> {
-    let current = read(bus)?.raw;
-    let value = encode(profile, current);
+    let current = read(bus)?;
+    if !current.capable {
+        return Err(Error::Unsupported("firmware does not advertise Shift profiles"));
+    }
+    let value = profile.to_ec();
     bus.write_ec(ec::SHIFT_MODE, value)?;
     Ok(value)
 }

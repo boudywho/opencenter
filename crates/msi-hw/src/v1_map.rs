@@ -430,28 +430,28 @@ pub const INSTANCES: &[Instance] = &[
     Instance {
         class: Class::Ap,
         index: 2,
-        meaning: "CPU fan tachometer, high byte (`Get_Fan(0)[0]`)",
-        source: "API_NB_Monitor/API_Monitor/PerformanceMonitor.cs:2073-2091",
-        confidence: Confidence::Observed,
-    },
-    Instance {
-        class: Class::Ap,
-        index: 3,
         meaning: "CPU fan tachometer, low byte (`Get_Fan(0)[1]`)",
         source: "API_NB_Monitor/API_Monitor/PerformanceMonitor.cs:2073-2091",
         confidence: Confidence::Observed,
     },
     Instance {
         class: Class::Ap,
+        index: 3,
+        meaning: "CPU fan tachometer, high byte (`Get_Fan(0)[0]`)",
+        source: "API_NB_Monitor/API_Monitor/PerformanceMonitor.cs:2073-2091",
+        confidence: Confidence::Observed,
+    },
+    Instance {
+        class: Class::Ap,
         index: 4,
-        meaning: "GPU fan tachometer, high byte (`Get_Fan(0)[2]`)",
+        meaning: "GPU fan tachometer, low byte (`Get_Fan(0)[3]`)",
         source: "API_NB_Monitor/API_Monitor/PerformanceMonitor.cs:2093-2105",
         confidence: Confidence::Observed,
     },
     Instance {
         class: Class::Ap,
         index: 5,
-        meaning: "GPU fan tachometer, low byte (`Get_Fan(0)[3]`)",
+        meaning: "GPU fan tachometer, high byte (`Get_Fan(0)[2]`)",
         source: "API_NB_Monitor/API_Monitor/PerformanceMonitor.cs:2093-2105",
         confidence: Confidence::Observed,
     },
@@ -679,11 +679,11 @@ pub const CURVE_TEMP_BLOCK_OFFSETS: [usize; 6] = [0, 3, 4, 5, 6, 7];
 /// (`UserScenario.cs:817-826`).
 pub const CURVE_DUTY_BLOCK_OFFSETS: [usize; 6] = [1, 2, 3, 4, 5, 6];
 
-/// `MSI_AP` ordinals of the CPU fan tachometer, high byte then low byte
+/// `MSI_AP` ordinals of the CPU fan tachometer, low byte then high byte
 /// (`PerformanceMonitor.cs:2080-2091`).
 pub const CPU_TACH_ORDINALS: [u16; 2] = [2, 3];
 
-/// `MSI_AP` ordinals of the GPU fan tachometer, high byte then low byte
+/// `MSI_AP` ordinals of the GPU fan tachometer, low byte then high byte
 /// (`PerformanceMonitor.cs:2093-2105`).
 pub const GPU_TACH_ORDINALS: [u16; 2] = [4, 5];
 

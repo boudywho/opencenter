@@ -190,10 +190,10 @@ impl<P: V1Port> V1Bus<P> {
     fn fan(&mut self, param: u8) -> Result<Vec<u8>> {
         match param {
             0 => {
-                let cpu_hi = self.read(Class::Ap, CPU_TACH_ORDINALS[0])?;
-                let cpu_lo = self.read(Class::Ap, CPU_TACH_ORDINALS[1])?;
-                let gpu_hi = self.read(Class::Ap, GPU_TACH_ORDINALS[0])?;
-                let gpu_lo = self.read(Class::Ap, GPU_TACH_ORDINALS[1])?;
+                let cpu_lo = self.read(Class::Ap, CPU_TACH_ORDINALS[0])?;
+                let cpu_hi = self.read(Class::Ap, CPU_TACH_ORDINALS[1])?;
+                let gpu_lo = self.read(Class::Ap, GPU_TACH_ORDINALS[0])?;
+                let gpu_hi = self.read(Class::Ap, GPU_TACH_ORDINALS[1])?;
                 Ok(tach_block((cpu_hi, cpu_lo), (gpu_hi, gpu_lo)).to_vec())
             }
             p if is_curve_param(p) => {
@@ -458,7 +458,7 @@ mod win {
     };
     use windows::Win32::System::Wmi::{
         IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-        WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+        WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
         WBEM_GENERIC_FLAG_TYPE,
     };
 
@@ -482,8 +482,8 @@ mod win {
 
     /// Live connection to `root\WMI`, able to query and update `MSI_*` instances.
     pub struct WinPort {
-        _com: Com,
         services: IWbemServices,
+        _com: Com,
     }
 
     impl WinPort {
@@ -505,7 +505,7 @@ mod win {
                     &BSTR::from(""),
                     &BSTR::from(""),
                     &BSTR::from(""),
-                    0,
+                    WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
                     &BSTR::from(""),
                     None,
                 )
@@ -688,10 +688,13 @@ impl V1Bus<win::WinPort> {
     /// Connect to `root\WMI` and return a legacy transport.
     ///
     /// Fails with [`Error::NotWindows`] only on non-Windows hosts; on Windows a COM or
-    /// WMI failure is reported as [`Error::Wmi`]. Whether the machine actually *has*
-    /// the legacy interface is a separate question — call [`is_available`] first.
+    /// WMI failure is reported as [`Error::Wmi`]. A connection requires MSI_AP rows.
     pub fn connect() -> Result<V1Bus<win::WinPort>> {
-        Ok(V1Bus::new(win::WinPort::connect()?))
+        let port = win::WinPort::connect()?;
+        if port.count(Class::Ap)? == 0 {
+            return Err(Error::Unsupported("no MSI_AP instances"));
+        }
+        Ok(V1Bus::new(port))
     }
 }
 
@@ -771,10 +774,10 @@ pub mod mock {
                 port.values.insert((Class::Vga, CURVE_DUTY_ORDINALS[i]), v);
             }
             // Tachometers: CPU 0x00C8 (=200), GPU 0x010B (=267).
-            port.values.insert((Class::Ap, 2), 0x00);
-            port.values.insert((Class::Ap, 3), 0xC8);
-            port.values.insert((Class::Ap, 4), 0x01);
-            port.values.insert((Class::Ap, 5), 0x0B);
+            port.values.insert((Class::Ap, 2), 0xC8);
+            port.values.insert((Class::Ap, 3), 0x00);
+            port.values.insert((Class::Ap, 4), 0x0B);
+            port.values.insert((Class::Ap, 5), 0x01);
             // Settings bytes.
             port.values.insert((Class::System, v1_map::SHIFT_MODE_ORDINAL), 0xC4);
             port.values.insert((Class::System, v1_map::FAN_CURVE_ORDINAL), 0x80);

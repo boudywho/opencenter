@@ -27,9 +27,9 @@
 //! transports do (no callbacks, no `IWbemObjectSink`, no cross-thread marshalling). An
 //! STA is perfectly usable for `IWbemLocator`/`IWbemServices` synchronous calls.
 //!
-//! So: try MTA, fall back to STA, and treat "already initialised" as success — but only
-//! call `CoUninitialize` when *we* were the one who initialised, never for a thread that
-//! another component owns.
+//! Try MTA and fall back to STA. Each successful `CoInitializeEx`, including
+//! `S_FALSE`, must be balanced by `CoUninitialize`. An apartment conflict adds no
+//! reference, so that path simply borrows the host apartment.
 //!
 //! # Ordering assumption
 //!
@@ -43,7 +43,7 @@
 
 #![allow(unsafe_code)]
 
-use core::ffi::c_void;
+use std::{marker::PhantomData, rc::Rc};
 
 /// Result of preparing COM for this thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl Apartment {
     pub fn label(self) -> &'static str {
         match self {
             Apartment::Multithreaded => "multithreaded (MTA)",
-            Apartment::Singlethreaded => "single-threaded (STA, inherited)",
+            Apartment::Singlethreaded => "single-threaded (STA)",
             Apartment::AlreadyInitialised => "already initialised by the host (inherited)",
         }
     }
@@ -85,8 +85,7 @@ pub const S_OK: i32 = 0;
 /// the exact logic that was wrong before.
 pub fn classify(hr: i32) -> Result<Apartment, i32> {
     match hr {
-        S_OK => Ok(Apartment::Multithreaded),
-        S_FALSE => Ok(Apartment::AlreadyInitialised),
+        S_OK | S_FALSE => Ok(Apartment::Multithreaded),
         // Another component already chose an apartment for this thread.
         RPC_E_CHANGED_MODE => Ok(Apartment::AlreadyInitialised),
         other => Err(other),
@@ -95,12 +94,11 @@ pub fn classify(hr: i32) -> Result<Apartment, i32> {
 
 /// Classify the result of the *second* attempt (single-threaded).
 ///
-/// `S_OK` means we now own an STA; `S_FALSE`/`RPC_E_CHANGED_MODE` mean somebody else got
-/// there first, which is still usable.
+/// Both successful return codes add an STA reference; a mode conflict does not.
 pub fn classify_sta(hr: i32) -> Result<Apartment, i32> {
     match hr {
-        S_OK => Ok(Apartment::Singlethreaded),
-        S_FALSE | RPC_E_CHANGED_MODE => Ok(Apartment::AlreadyInitialised),
+        S_OK | S_FALSE => Ok(Apartment::Singlethreaded),
+        RPC_E_CHANGED_MODE => Ok(Apartment::AlreadyInitialised),
         other => Err(other),
     }
 }
@@ -162,11 +160,13 @@ pub fn release(_apartment: Apartment) {}
 #[derive(Debug)]
 pub struct ComGuard {
     apartment: Apartment,
+    // CoUninitialize must run on the thread that called CoInitializeEx.
+    _thread: PhantomData<Rc<()>>,
 }
 
 impl ComGuard {
     pub fn new() -> Result<ComGuard, i32> {
-        ensure().map(|apartment| ComGuard { apartment })
+        ensure().map(|apartment| ComGuard { apartment, _thread: PhantomData })
     }
 
     /// Which apartment the thread ended up in — surfaced in diagnostics so a future
@@ -182,14 +182,6 @@ impl Drop for ComGuard {
     }
 }
 
-// `Apartment` is `Send`; nothing here holds a COM pointer, so no `unsafe impl` is needed.
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Apartment>();
-    // Silence the unused-import warning for `c_void` on non-Windows builds.
-    let _ = core::mem::size_of::<*mut c_void>();
-};
-
 #[cfg(test)]
 mod tests {
     use super::{classify, classify_sta, Apartment, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -201,9 +193,9 @@ mod tests {
     }
 
     #[test]
-    fn already_initialised_is_success_not_failure() {
-        // This is the regression: S_FALSE must not be an error.
-        assert_eq!(classify(S_FALSE), Ok(Apartment::AlreadyInitialised));
+    fn already_initialised_adds_another_owned_reference() {
+        assert!(classify(S_FALSE).unwrap().we_own_it());
+        assert!(classify_sta(S_FALSE).unwrap().we_own_it());
         assert!(!Apartment::AlreadyInitialised.we_own_it());
     }
 

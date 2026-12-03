@@ -3,6 +3,7 @@
 /dist/*.msi
 /dist/*.pdb
 /dist/Fan.txt
+/graphify-out/
 *.tmp
 *.log
 .DS_Store

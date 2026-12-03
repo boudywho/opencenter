@@ -17,7 +17,7 @@
 
 use crate::diaglog;
 use msi_hw::gate::Mode;
-use msi_hw::{diag, v1, wmi, Abi, EcBus, Error, Hardware};
+use msi_hw::{diag, prereq, v1, wmi, Abi, EcBus, Hardware};
 
 /// Which transport ended up open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,15 +61,32 @@ pub struct Opened {
 pub fn open() -> Opened {
     let mut attempts = Vec::new();
 
-    // 1. Modern interface.
-    match wmi::WmiAcpi::connect() {
+    let mut modern = wmi::WmiAcpi::connect();
+    if let Err(e) = &modern {
+        // A missing firmware class cannot be repaired by starting WMI. Only try
+        // after a namespace connection failure, and only if service state warrants it.
+        if e.step == diag::WmiStep::ConnectServer {
+            let report = prereq::check();
+            if report.elevated && !report.repairable().is_empty() {
+                attempts.push(format!("MSI_ACPI: {}", e.detail()));
+                let outcomes = prereq::repair(&report);
+                for outcome in &outcomes {
+                    diaglog::log(format!("WMI startup: {}", outcome.detail));
+                    attempts.push(outcome.detail.clone());
+                }
+                if outcomes.iter().any(|outcome| outcome.ok) {
+                    modern = wmi::WmiAcpi::connect();
+                }
+            }
+        }
+    }
+
+    match modern {
         Ok(bus) => {
             let abi = bus.abi();
             attempts.push(format!(
-                "MSI_ACPI: connected at {} (abi {}), instance {}",
-                bus.instance_path(),
-                abi.major(),
-                bus.instance_path()
+                "MSI_ACPI: connected (ABI {abi}); {}",
+                bus.instance_source()
             ));
             diaglog::log(format!(
                 "transport=acpi abi={} instance={}",
@@ -91,40 +108,24 @@ pub fn open() -> Opened {
     }
 
     // 2. Legacy property interface.
-    if v1::is_available() {
-        match v1::V1Wmi::connect() {
-            Ok(bus) => {
-                let probe = v1::probe();
-                diaglog::log(format!("transport=legacy {}", probe.summary()));
-                attempts.push(format!(
-                    "legacy classes: connected ({})",
-                    probe.summary()
-                ));
-                return Opened {
-                    hardware: Hardware::new(Box::new(bus), Mode::DryRun),
-                    kind: Kind::Legacy,
-                    attempts,
-                    error: None,
-                };
-            }
-            Err(e) => {
-                diaglog::log(format!("transport=legacy failed: {e}"));
-                attempts.push(format!("legacy classes: {e}"))
-            }
+    match v1::V1Wmi::connect() {
+        Ok(bus) => {
+            diaglog::log("transport=legacy");
+            attempts.push("legacy classes: MSI_AP instances available".into());
+            return Opened {
+                hardware: Hardware::new(Box::new(bus), Mode::DryRun),
+                kind: Kind::Legacy,
+                attempts,
+                error: None,
+            };
         }
-    } else {
-        diaglog::log("transport=legacy unavailable: no MSI_AP instances");
-        attempts.push("legacy classes: no MSI_AP instances answered".to_string());
+        Err(e) => {
+            diaglog::log(format!("transport=legacy failed: {e}"));
+            attempts.push(format!("legacy classes: {e}"))
+        }
     }
 
     // 3. Nothing worked: keep the window usable and explain why.
-    let mut inv = diag::inventory();
-    for line in diag::render_text(&inv).lines() {
-        if line.starts_with("MSI_") || line.contains("abi") {
-            attempts.push(format!("inventory: {}", line.trim()));
-        }
-    }
-    inv.note("no transport could be opened");
     diaglog::log("transport=none: neither interface answered");
     Opened {
         hardware: Hardware::new(
@@ -141,13 +142,6 @@ pub fn open() -> Opened {
                 .to_string(),
         ),
     }
-}
-
-/// Explain an error from the modern transport, including the elevation hint.
-#[allow(dead_code)]
-pub fn explain(err: &Error) -> String {
-    // `Error::Wmi` already carries the step/HRESULT detail the transport produced.
-    err.to_string()
 }
 
 #[cfg(test)]
