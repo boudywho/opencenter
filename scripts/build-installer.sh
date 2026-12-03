@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.2.1"
+readonly VERSION="1.2.2"
 readonly TARGET="x86_64-pc-windows-gnu"
 readonly PROFILE="release"
 readonly APP_NAME="opencenter"

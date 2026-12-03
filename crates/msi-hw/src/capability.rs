@@ -19,7 +19,7 @@ use crate::error::{Abi, Result};
 pub struct Model {
     /// `SystemProductName` verbatim (e.g. `Titan GT77HX 13VI`).
     pub product_name: String,
-    /// Fan count from `Fan.txt`, when the model is listed.
+    /// Fan count from the supplied model table or an audited built-in entry.
     pub fan_count: Option<u8>,
     /// `true` when the model appears in `WhisperModeList.txt`.
     pub whisper_mode: bool,
@@ -118,7 +118,7 @@ pub fn parse_whisper_list(text: &str) -> Vec<String> {
 /// Build the model record used for gating.
 pub fn detect(fan_table: &crate::fan::FanTable, whisper_list: &[String]) -> Model {
     let product_name = read_product_name();
-    let fan_count = fan_table.fan_count(&product_name);
+    let fan_count = model_fan_count(&product_name, fan_table);
     let whisper_mode = whisper_list
         .iter()
         .any(|w| w.eq_ignore_ascii_case(&product_name));
@@ -126,6 +126,28 @@ pub fn detect(fan_table: &crate::fan::FanTable, whisper_list: &[String]) -> Mode
         product_name,
         fan_count,
         whisper_mode,
+    }
+}
+
+fn model_fan_count(product_name: &str, table: &crate::fan::FanTable) -> Option<u8> {
+    table.fan_count(product_name).or_else(|| {
+        // MSI NBFoundation 2.0.2611.1101, app/Fan.txt:107,121. Exact model only.
+        product_name.eq_ignore_ascii_case("GF63 Thin 11UCX").then_some(1)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fan::FanTable;
+
+    #[test]
+    fn gf63_11ucx_uses_the_audited_fan_count_without_assuming_sibling_models() {
+        let empty = FanTable::default();
+        assert_eq!(model_fan_count("GF63 Thin 11UCX", &empty), Some(1));
+        assert_eq!(model_fan_count("GF63 Thin 11UC", &empty), None);
+        let local = FanTable::parse("GF63 Thin 11UCX:2");
+        assert_eq!(model_fan_count("GF63 Thin 11UCX", &local), Some(2));
     }
 }
 

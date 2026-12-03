@@ -121,8 +121,8 @@ NVAPI, not EC), EC page banking, and every cloud feature.
 
 ## The window (`opencenter.exe`)
 
-One 880×700 window, a system-tray icon whose tooltip carries live temperatures, and
-nothing else running in the background. Layout:
+The main window uses a left sidebar and a hardware status bar. The Overview
+page includes these readings when available:
 
 ```
 ┌ OpenCenter ──────────── ABI 3 · Titan GT77HX 13VI · 4 fans ──────── [ ] allow writes ┐
@@ -151,13 +151,15 @@ nothing else running in the background. Layout:
 * Temperatures are colour-coded against the vendor's default 87 °C thermal target.
 * The charts are painted with `egui::Painter`; eframe renders the window through
   wgpu's Direct3D 12 backend.
-* Tray icon: double-click restores (or hides) the window; the tooltip carries
-  `CPU 65°C GPU 58°C — fans 2400 / 1797 RPM` on every sample.
-* Seven tabs, so every implemented control is reachable without a terminal:
-  **Monitor** (cards, charts, raw ACPI detail) · **Cooling** (Cooler Boost, six-point
+* Minimize or close the window to the notification area (including **Hidden Icons**).
+  Left-click the icon to hide or restore; right-click for **Open/Hide** or **Exit**.
+  The tooltip shows live temperatures and fan RPM when available.
+* The sidebar includes **Overview** (cards, charts, raw ACPI detail) ·
+  **Cooling** (Cooler Boost, six-point
   curve per fan with the EC's temperature breakpoints, fan inventory and count
-  override) · **Power** (profile, PL1/PL2, dynamic boost, thermal target) ·
-  **Battery** (ceiling with 60/80/100 presets, OS battery state) · **Input**
+  override) · **User Scenario** (MSI firmware profile, PL1/PL2, dynamic boost,
+  thermal target, and separate Windows power preferences) ·
+  **Battery** (ceiling with 60/80/100 presets, OS battery state) · **Keyboard**
   (backlight level and on/off) · **GPU** (display-path state, legacy discrete
   request behind a confirmation) · **Settings** (start with Windows, start
   minimised, poll interval, model/capability info, raw-block dump, copy status as
@@ -207,7 +209,7 @@ rustup target add x86_64-pc-windows-gnu
 bash scripts/build-installer.sh
 ```
 
-Output: `dist/OpenCenter-1.2.1-setup.exe` plus the two standalone executables.
+Output: `dist/OpenCenter-1.2.2-setup.exe` plus the two standalone executables.
 
 Optional data files, read from next to the executable if present:
 

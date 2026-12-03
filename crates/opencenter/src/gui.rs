@@ -1,7 +1,7 @@
 //! OpenCenter window — the primary interface.
 //!
 //! Design: **GUI first**. Every control the hardware exposes is reachable here, laid
-//! out in tabs so nothing is hidden behind a CLI flag. The window is a thin view over
+//! out in pages so nothing is hidden behind a CLI flag. The window is a thin view over
 //! [`msi_hw::Hardware`]; reads are always live, writes stay disabled until
 //! "Allow writes" is ticked (and that choice is never persisted).
 //!
@@ -36,8 +36,8 @@ enum Tab {
 impl Tab {
     const ALL: [Tab; 7] = [
         Tab::Monitor,
-        Tab::Cooling,
         Tab::Power,
+        Tab::Cooling,
         Tab::Battery,
         Tab::Input,
         Tab::Gpu,
@@ -46,11 +46,11 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Monitor => "Monitor",
+            Tab::Monitor => "Overview",
             Tab::Cooling => "Cooling",
-            Tab::Power => "Power",
+            Tab::Power => "User Scenario",
             Tab::Battery => "Battery",
-            Tab::Input => "Input",
+            Tab::Input => "Keyboard",
             Tab::Gpu => "GPU",
             Tab::Settings => "Settings",
         }
@@ -146,6 +146,8 @@ impl App {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.visuals.selection.bg_fill = Color32::from_rgb(108, 38, 48);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(255, 140, 153));
         cc.egui_ctx.set_style(style);
 
         let table = settings_path_side_file("Fan.txt")
@@ -567,14 +569,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("OpenCenter").size(20.0).strong());
                 ui.separator();
-                for t in Tab::ALL {
-                    if ui
-                        .selectable_label(self.tab == t, t.label())
-                        .clicked()
-                    {
-                        self.tab = t;
-                    }
-                }
+                ui.label(RichText::new(self.tab.label()).color(ui.visuals().weak_text_color()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -626,8 +621,8 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.small(self.kind.label());
+            ui.horizontal_wrapped(|ui| {
+                    ui.small(self.kind.label());
                 ui.separator();
                 let model = if self.model.product_name.is_empty() {
                     "model: unknown".to_string()
@@ -656,6 +651,19 @@ impl eframe::App for App {
                 };
                 ui.small(RichText::new(text).color(colour));
             });
+        });
+
+        egui::SidePanel::left("navigation").exact_width(144.0).resizable(false).show(ctx, |ui| {
+            ui.add_space(8.0);
+            ui.small("HARDWARE CONTROL");
+            ui.add_space(6.0);
+            for tab in Tab::ALL {
+                let selected = self.tab == tab;
+                let button = egui::Button::new(tab.label()).selected(selected).frame(selected);
+                if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
+                    self.tab = tab;
+                }
+            }
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -748,6 +756,10 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_settings(ctx);
+            if tray::available() && !tray::is_exit_requested() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         }
     }
 }
@@ -774,7 +786,7 @@ impl App {
             .unwrap_or_default();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 card(
                     ui,
                     "CPU",
@@ -789,7 +801,7 @@ impl App {
                 );
                 card(
                     ui,
-                    "CPU fan",
+                    if self.fan_count() == Some(1) { "System fan" } else { "CPU fan" },
                     fans.first()
                         .copied()
                         .flatten()
@@ -797,16 +809,18 @@ impl App {
                         .unwrap_or_else(|| "--".into()),
                     Color32::from_rgb(120, 170, 230),
                 );
-                card(
-                    ui,
-                    "GPU fan",
-                    fans.get(1)
-                        .copied()
-                        .flatten()
-                        .map(|r| format!("{r} RPM"))
-                        .unwrap_or_else(|| "--".into()),
-                    Color32::from_rgb(120, 170, 230),
-                );
+                if self.fan_count() != Some(1) {
+                    card(
+                        ui,
+                        "GPU fan",
+                        fans.get(1)
+                            .copied()
+                            .flatten()
+                            .map(|r| format!("{r} RPM"))
+                            .unwrap_or_else(|| "--".into()),
+                        Color32::from_rgb(120, 170, 230),
+                    );
+                }
                 card(
                     ui,
                     "CPU load",
@@ -1088,7 +1102,7 @@ impl App {
                     }
                 });
                 ui.small(format!(
-                    "measured now: {} · Fan.txt: {}",
+                    "measured now: {} · model table: {}",
                     match self.measured_fans {
                         Some(n) => format!("{n}"),
                         None => "not yet".into(),
@@ -1104,13 +1118,20 @@ impl App {
 
     fn tab_power(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            self.windows_power(ui);
+            ui.heading("Performance & cooling");
+            ui.label("Check the active firmware profile and adjust the controls your laptop reports.");
             if !self.kind.is_hardware() || self.sample_error.is_some() {
-                ui.label("MSI Shift profiles and hardware power limits require a working MSI hardware interface.");
+                section(ui, "MSI firmware controls", |ui| {
+                    ui.label("Shift profiles and hardware power limits require a working MSI hardware interface.");
+                    if ui.button("Show hardware diagnostics").clicked() {
+                        self.show_diagnostics();
+                    }
+                });
+                self.windows_power(ui);
                 return;
             }
             let current = self.status.as_ref().and_then(|s| s.shift.profile);
-            section(ui, "Performance profile", |ui| {
+            section(ui, "MSI firmware profile", |ui| {
                 if !self.has_reading("profile") {
                     ui.label("Unavailable on this hardware connection.");
                     return;
@@ -1119,7 +1140,7 @@ impl App {
                     ui.label("Firmware does not advertise Shift profiles.");
                     return;
                 }
-                ui.label("Activates the selected Shift profile (EC 0xD2).");
+                ui.label("Changes the firmware’s Shift profile. The CPU still chooses its clock speed based on load, power, and temperature.");
                 ui.horizontal_wrapped(|ui| {
                     for p in profile::Profile::ALL {
                         let label = match p {
@@ -1207,14 +1228,15 @@ impl App {
                     self.report(r);
                 }
             });
+            ui.collapsing("Windows power preference", |ui| self.windows_power(ui));
         });
     }
 
     fn windows_power(&mut self, ui: &mut egui::Ui) {
         use msi_hw::windows_power::{self, PowerMode, Supply};
 
-        section(ui, "Windows power mode", |ui| {
-            ui.small("Select a mode to apply it for that power source. This changes Windows policy only.");
+        section(ui, "Windows power preference", |ui| {
+            ui.small("Changes Windows policy for each power source. It does not set an MSI profile or lock CPU/GPU clocks.");
             for supply in [Supply::Ac, Supply::Battery] {
                 match windows_power::current(supply) {
                     Ok(current) => {
@@ -1527,27 +1549,41 @@ impl App {
 
 /// Notification-area icon.
 ///
-/// A message-only window on its own thread owns the icon; double-clicking restores the
-/// main window, and the tooltip shows live temperatures. No network, no extra crate.
+/// A hidden window on its own thread owns the icon and the native context menu.
 pub mod tray {
     use eframe::egui;
-    use core::sync::atomic::{AtomicIsize, Ordering};
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NIM_SETVERSION, NIM_SETFOCUS, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, LoadIconW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage,
-        IDI_APPLICATION, SW_HIDE, SW_SHOW, WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        LoadIconW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        SetTimer, ShowWindowAsync, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
+        SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+        WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
+    const MINIMIZE_TIMER: usize = 1;
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static VERSION_4: AtomicBool = AtomicBool::new(false);
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn available() -> bool {
+        AVAILABLE.load(Ordering::Acquire)
+    }
+
+    pub fn is_exit_requested() -> bool {
+        EXIT_REQUESTED.load(Ordering::Acquire)
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(core::iter::once(0)).collect()
@@ -1561,45 +1597,129 @@ pub mod tray {
         tip
     }
 
-    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        match msg {
-            WM_TRAY => {
-                let event = lp.0 as u32;
-                if event == WM_LBUTTONDBLCLK || event == WM_RBUTTONUP {
-                    let title = wide("OpenCenter");
-                    // SAFETY: title is a live NUL-terminated UTF-16 buffer.
-                    unsafe {
-                        let main = FindWindowW(PCWSTR::null(), PCWSTR::from_raw(title.as_ptr()));
-                        if main.0 != 0 {
-                            let vis = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(main);
-                            let _ = ShowWindow(main, if vis.as_bool() { SW_HIDE } else { SW_SHOW });
-                            if !vis.as_bool() {
-                                let _ = SetForegroundWindow(main);
-                            }
-                        }
-                    }
-                }
-                LRESULT(0)
-            }
-            0x0010 /* WM_CLOSE */ => {
-                // SAFETY: removing our own icon before the window goes away.
-                unsafe {
-                    let nid = NOTIFYICONDATAW {
-                        cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: hwnd,
-                        uID: 1,
-                        ..Default::default()
-                    };
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-                    PostQuitMessage(0);
-                }
-                LRESULT(0)
-            }
-            _ => {
-                // SAFETY: default handling for every other message.
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    fn add_icon(hwnd: HWND) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: WM_TRAY,
+            szTip: tip_array("OpenCenter"),
+            ..Default::default()
+        };
+        // SAFETY: the icon and window handles are live and owned by this process.
+        unsafe {
+            data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let version_4 = added && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();
+            VERSION_4.store(version_4, Ordering::Release);
+            AVAILABLE.store(added, Ordering::Release);
+            added
+        }
+    }
+
+    fn main_window() -> Option<HWND> {
+        let mut pid = 0;
+        // SAFETY: the title is static and pid is a valid out parameter.
+        unsafe {
+            let main = FindWindowW(PCWSTR::null(), w!("OpenCenter"));
+            if main.0 != 0 && GetWindowThreadProcessId(main, Some(&mut pid)) != 0 && pid == std::process::id() {
+                return Some(main);
             }
         }
+        None
+    }
+
+    fn toggle(main: HWND) {
+        // SAFETY: main is this process's GUI window. Async show avoids a synchronous cross-thread call.
+        unsafe {
+            if IsIconic(main).as_bool() {
+                let _ = ShowWindowAsync(main, SW_RESTORE);
+                let _ = SetForegroundWindow(main);
+            } else if IsWindowVisible(main).as_bool() {
+                let _ = ShowWindowAsync(main, SW_HIDE);
+            } else {
+                let _ = ShowWindowAsync(main, SW_SHOW);
+                let _ = SetForegroundWindow(main);
+            }
+        }
+    }
+
+    fn show_menu(hwnd: HWND, main: HWND) {
+        // SAFETY: the menu is owned here, and all calls use live window or menu handles.
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let visible = IsWindowVisible(main).as_bool() && !IsIconic(main).as_bool();
+            let label = if visible { w!("Hide OpenCenter") } else { w!("Open OpenCenter") };
+            let mut cursor = POINT::default();
+            let choice = if AppendMenuW(menu, MF_STRING, 1, label).is_ok()
+                && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_ok()
+                && AppendMenuW(menu, MF_STRING, 2, w!("Exit")).is_ok()
+                && GetCursorPos(&mut cursor).is_ok()
+            {
+                let _ = SetForegroundWindow(hwnd);
+                let selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                    cursor.x, cursor.y, 0, hwnd, None).0;
+                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                selected
+            } else { 0 };
+            let _ = DestroyMenu(menu);
+            match choice {
+                1 => toggle(main),
+                2 => {
+                    EXIT_REQUESTED.store(true, Ordering::Release);
+                    if IsIconic(main).as_bool() {
+                        let _ = ShowWindowAsync(main, SW_RESTORE);
+                    } else if !IsWindowVisible(main).as_bool() {
+                        let _ = ShowWindowAsync(main, SW_SHOW);
+                    }
+                    if PostMessageW(main, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+                        EXIT_REQUESTED.store(false, Ordering::Release);
+                    }
+                }
+                _ => {
+                    let _ = Shell_NotifyIconW(NIM_SETFOCUS, &NOTIFYICONDATAW {
+                        cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: hwnd, uID: 1, ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_TRAY {
+            let event = lp.0 as u32 & 0xFFFF;
+            if let Some(main) = main_window() {
+                let modern = VERSION_4.load(Ordering::Acquire);
+                const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+                match (modern, event) {
+                    (true, NIN_SELECT | NIN_KEYSELECT) | (false, WM_LBUTTONUP) => toggle(main),
+                    (true, WM_CONTEXTMENU) | (false, WM_RBUTTONUP) => show_menu(hwnd, main),
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Acquire) {
+            add_icon(hwnd);
+            return LRESULT(0);
+        }
+        if msg == WM_TIMER && wp.0 == MINIMIZE_TIMER && available() && !is_exit_requested() {
+            // eframe stops painting native minimized windows. Detect the transition
+            // from the tray thread so the GUI need not render a frame to hide itself.
+            if let Some(main) = main_window() {
+                unsafe {
+                    if IsIconic(main).as_bool() && IsWindowVisible(main).as_bool() {
+                        let _ = ShowWindowAsync(main, SW_HIDE);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        // SAFETY: default handling for messages not owned here.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
     /// Update the tray tooltip. Safe before the icon exists (no-op).
@@ -1614,7 +1734,7 @@ pub mod tray {
                 cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: HWND(raw),
                 uID: 1,
-                uFlags: NIF_TIP,
+                uFlags: NIF_TIP | NIF_SHOWTIP,
                 szTip: tip_array(text),
                 ..Default::default()
             };
@@ -1661,28 +1781,22 @@ pub mod tray {
                     return;
                 }
                 TRAY_HWND.store(hwnd.0, Ordering::Relaxed);
+                TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Release);
+                SetTimer(hwnd, MINIMIZE_TIMER, 250, None);
 
-                let nid = NOTIFYICONDATAW {
-                    cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: 1,
-                    uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                    uCallbackMessage: WM_TRAY,
-                    hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-                    szTip: tip_array("OpenCenter"),
-                    ..Default::default()
-                };
-                let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                let added = add_icon(hwnd);
                 let _ = send.send(added);
                 ctx.request_repaint();
-                if added {
-                    let mut msg = core::mem::zeroed();
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let mut msg = core::mem::zeroed();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
+                let _ = Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW {
+                    cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd, uID: 1, ..Default::default()
+                });
+                AVAILABLE.store(false, Ordering::Release);
                 TRAY_HWND.store(0, Ordering::Relaxed);
             }
         });

@@ -29,7 +29,7 @@ Check that the files inside the installer match the loose executables:
 ```sh
 set -o pipefail
 for exe in opencenter.exe opencenter-cli.exe; do
-  7z x -so dist/OpenCenter-1.2.1-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
+  7z x -so dist/OpenCenter-1.2.2-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
 done
 ```
 
@@ -39,7 +39,9 @@ done
   the GUI and CLI with no MSI Center or redistributables, and confirm the GUI
   opens with Microsoft Basic Display Adapter active. The graphics log should
   identify the selected DX12 adapter; a software adapter reports `Cpu`.
-- **Windows lifecycle:** start twice, restore from the tray, enable and disable
+- **Windows lifecycle:** start twice; minimize and close to Hidden Icons;
+  left-click to hide/show; right-click to open the menu and choose Exit;
+  check tray restoration after Explorer restarts. Enable and disable
   the logon task, log on while on battery, and upgrade with a locked executable.
   Uninstall with a user-supplied `Fan.txt` present and check it remains.
 - **MSI hardware without the vendor suite:** test a modern ACPI WMI model and a

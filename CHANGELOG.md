@@ -2,6 +2,15 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.2.2 — Unreleased
+
+* Move navigation to the sidebar and show MSI firmware controls first under
+  User Scenario. Windows power preferences are labeled separately.
+* Minimize or close to the tray; left-click to hide or restore, right-click for
+  the native Open/Hide and Exit menu.
+* Recognize the GF63 Thin 11UCX's one-fan layout from MSI's model table even
+  without a local `Fan.txt`.
+
 ## 1.2.1 — Unreleased
 
 * Configure local WMI proxies to authenticate and impersonate the existing
