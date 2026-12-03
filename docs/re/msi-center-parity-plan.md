@@ -7,7 +7,7 @@
 ## First independent slice: battery
 
 - [x] Reuse `battery.rs`, `Hardware` and the existing write gate for the vendor's Mobility, Balanced and Best for Battery modes. Assert 100/80/60 keep EC `0xD7` bit 7 in both states, dry-run sends no writes, and read-back is checked.
-- [x] Read the calibration tool's Windows battery fields using `wmi.rs` and `battery.rs`. Match active battery rows by WMI instance name so a pack's full capacity cannot be attributed to another pack. Treat unknown flags and values as unavailable and test the normalization.
+- [x] Read the calibration tool's Windows battery fields using `wmi.rs` and `battery.rs`. Match active battery rows by WMI instance name and tag so a pack's full capacity cannot be attributed to another pack. Treat unknown flags, units and values as unavailable and test the normalization.
 - [x] Add the presets and read-only readings to the GUI Battery tab and the CLI. Keep custom `--limit` and `--disable` behavior. `battery readings` must not require MSI ACPI or allow demo data to be confused with real data.
 - [x] Run the Linux workspace suite and the Windows-target check.
 - [ ] Compare live battery readings and preset read-back; exercise calibration and its recovery on Windows hardware.
@@ -35,3 +35,25 @@
 ## Remaining workstreams
 
 Model policy: identify which bundled and downloaded inputs affect model feature selection; implement exact lookups as formats and precedence are recovered. For User Scenario and cooling, replay each supported scenario with its own fan and power policy, then test apply, restore and resume against the vendor. For monitoring and GPU, implement the identified provider and device gates by feature. For General Settings and lighting, test each end-to-end operation only on a matching board/controller. Add dependencies only after their version, interface and need are established, and track Windows acceptance per model in the parity evidence file.
+
+## First Windows comparison
+
+On the GF63 Thin 11UCX with MSI Center 2.0.76.0 installed, collect the following
+from an elevated console. These commands do not change a scenario:
+
+```powershell
+.\opencenter-cli.exe model
+.\opencenter-cli.exe scenario
+.\opencenter-cli.exe status --json
+.\opencenter-cli.exe fan show
+.\opencenter-cli.exe windows-power
+.\opencenter-cli.exe gpu telemetry
+.\opencenter-cli.exe battery readings
+```
+
+Run the scenario, status, fan and Windows power commands after changing the
+scenario in MSI Center, then again after sleep/resume and on battery. Record
+the exact labels MSI offers and whether Intelligent/Smart Auto is enabled.
+Identify each comparison by model, BIOS/EC revision and SDK version. For the
+one-fan GF63, compare CPU fan duty and tachometer readings; a reply to the
+second curve block does not show that a second fan is fitted.
