@@ -69,6 +69,29 @@ The schema is system-wide and may be shared with MSI software, so uninstall does
 not remove it. See [the dependency audit](../docs/re/msi-hardware-dependencies.md)
 for the extraction chain and the distinction between schema and firmware support.
 
+### Migrating from QuietMSI
+
+If Diagnostics shows `MofImagePath` pointing to `Program Files\QuietMSI\Support`,
+exit QuietMSI and uninstall it through Windows Installed apps if it is still
+installed. QuietMSI's uninstall intentionally retains the shared WMI registration.
+It can keep Windows using QuietMSI's schema instead of MSI's own class names.
+
+Use the [migration script](../scripts/migrate-quietmsi-schema.ps1) from an
+administrator PowerShell after installing OpenCenter and extracting the audited
+`msiapcfg.dll`. Without `-Apply` it only checks and reports what it would do:
+
+```powershell
+.\migrate-quietmsi-schema.ps1 -Schema 'C:\path\to\msiapcfg.dll'
+.\migrate-quietmsi-schema.ps1 -Schema 'C:\path\to\msiapcfg.dll' -Apply
+```
+
+The script backs up the old value and removes only a matching QuietMSI
+registration, then runs the existing OpenCenter installer command for the schema.
+It restores the old registration if that command fails and the slot is still empty.
+It does not delete QuietMSI files or reset Windows WMI. Restart Windows after
+success and check `MSI_ACPI` and `MSI_AP` in OpenCenter Diagnostics before enabling
+hardware writes.
+
 ## Build and inspect on Linux
 
 Install Rust 1.88 or later, the `x86_64-pc-windows-gnu` Rust target, MinGW-w64
