@@ -1,0 +1,148 @@
+//! Capability / model gating.
+//!
+//! The original decides what to show from three places, all of which are read
+//! locally and without any network access:
+//!
+//! * `HKLM\HARDWARE\DESCRIPTION\System\BIOS\SystemProductName` — marketing name
+//!   (`SharedData/API.cs`, `MSI.CentralServer/C_NB_Features.cs`).
+//! * `Fan.txt` — `"<model>:<fan count>"`, shipped beside `MSIAPService.exe`.
+//! * `WhisperModeList.txt` — model codes that expose Whisper Mode.
+//!
+//! Feature availability itself comes from the ACPI handshake: with
+//! `WmiMajorVersion < 2` the original degrades to the kernel/port path, and this
+//! rewrite reports the feature as unsupported instead of guessing registers.
+
+use crate::error::{Abi, Result};
+
+/// Model identity as the shipped code sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    /// `SystemProductName` verbatim (e.g. `Titan GT77HX 13VI`).
+    pub product_name: String,
+    /// Fan count from `Fan.txt`, when the model is listed.
+    pub fan_count: Option<u8>,
+    /// `true` when the model appears in `WhisperModeList.txt`.
+    pub whisper_mode: bool,
+}
+
+impl Model {
+    pub fn fan_count_or(&self, default: u8) -> u8 {
+        self.fan_count.unwrap_or(default).clamp(1, 4)
+    }
+}
+
+/// `SystemProductName` from the BIOS registry key, or an empty string.
+#[allow(unsafe_code)]
+pub fn read_product_name() -> String {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+        };
+
+        const SUBKEY: &str = "HARDWARE\\DESCRIPTION\\System\\BIOS";
+        const VALUE: &str = "SystemProductName";
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(core::iter::once(0)).collect()
+        }
+
+        let subkey = wide(SUBKEY);
+        let value_name = wide(VALUE);
+        let mut key = HKEY::default();
+        // SAFETY: all pointers reference live, NUL-terminated UTF-16 buffers and a
+        // correctly sized output buffer; the key is closed on every path.
+        unsafe {
+            let rc = windows::Win32::System::Registry::RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                0,
+                windows::Win32::System::Registry::KEY_READ,
+                &mut key,
+            );
+            if rc.is_err() {
+                return String::new();
+            }
+            let mut buf = [0u16; 256];
+            let mut size = (buf.len() * 2) as u32;
+            let rc = RegGetValueW(
+                key,
+                PCWSTR::null(),
+                PCWSTR::from_raw(value_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(key);
+            if rc.is_err() {
+                return String::new();
+            }
+            let n = (size as usize / 2).min(buf.len());
+            let end = buf[..n].iter().position(|c| *c == 0).unwrap_or(n);
+            String::from_utf16_lossy(&buf[..end])
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
+/// Parse `WhisperModeList.txt` (comma separated model codes/names).
+pub fn parse_whisper_list(text: &str) -> Vec<String> {
+    text.split([',', '\n', '\r'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Build the model record used for gating.
+pub fn detect(fan_table: &crate::fan::FanTable, whisper_list: &[String]) -> Model {
+    let product_name = read_product_name();
+    let fan_count = fan_table.fan_count(&product_name);
+    let whisper_mode = whisper_list
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(&product_name));
+    Model {
+        product_name,
+        fan_count,
+        whisper_mode,
+    }
+}
+
+/// Which features may be driven at all, given the ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub abi: Abi,
+    pub profile: bool,
+    pub power_limits: bool,
+    pub fan_curve: bool,
+    pub cooler_boost: bool,
+    pub charge_limit: bool,
+    pub keyboard_backlight: bool,
+}
+
+impl Capabilities {
+    pub fn from_abi(abi: Abi) -> Capabilities {
+        let ok = abi >= Abi::V2;
+        Capabilities {
+            abi,
+            profile: ok,
+            power_limits: ok,
+            fan_curve: ok,
+            cooler_boost: ok,
+            charge_limit: ok,
+            keyboard_backlight: ok,
+        }
+    }
+
+    pub fn require(&self, feature: &'static str, enabled: bool) -> Result<()> {
+        if enabled {
+            Ok(())
+        } else {
+            Err(crate::error::Error::Unsupported(feature))
+        }
+    }
+}

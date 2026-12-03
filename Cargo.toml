@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/msi-hw", "crates/opencenter"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+authors = ["OpenCenter contributors"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

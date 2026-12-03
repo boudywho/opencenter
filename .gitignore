@@ -1,0 +1,8 @@
+/target/
+/dist/*.exe
+/dist/*.msi
+/dist/*.pdb
+/dist/Fan.txt
+*.tmp
+*.log
+.DS_Store

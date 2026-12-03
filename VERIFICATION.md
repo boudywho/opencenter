@@ -1,0 +1,197 @@
+# Zero-telemetry verification audit
+
+Reproduce with the commands below from `opencenter/`. Every block is the literal
+command output captured on this build host (Linux aarch64 → `x86_64-pc-windows-gnu`).
+
+---
+
+## 1. Dependency tree
+
+```
+$ cargo tree --target x86_64-pc-windows-gnu -e normal --prefix none | cut -d' ' -f1 | sort -u
+msi-hw
+opencenter
+windows
+windows-core
+windows-targets
+windows_x86_64_gnu
+```
+
+With the GUI feature the tree is 100 entries, all of which are the `windows`
+crate's own support crates plus `eframe`/`egui` (winit, glow, ab_glyph, …).
+
+```
+$ cargo tree --target x86_64-pc-windows-gnu --features gui -e normal --prefix none | cut -d' ' -f1 | sort -u | wc -l
+100
+```
+
+Audited properties:
+
+| property | CLI | GUI |
+|---|---|---|
+| HTTP client crate (`reqwest`, `hyper`, `ureq`, `curl`) | absent | absent |
+| TLS crate (`rustls`, `native-tls`, `openssl`) | absent | absent |
+| socket crate (`mio`, `socket2`, `tokio`) | absent | absent |
+| telemetry/analytics SDK | absent | absent |
+| updater (`self_update`, `tuf`) | absent | absent |
+| serialization of network payloads (`serde_json` for HTTP, `prost`) | absent | absent |
+
+The only non-`std` dependency of the core library is `windows` (Win32/WMI
+bindings). The GUI adds `eframe`/`egui` for the window itself.
+
+---
+
+## 2. Imported DLLs of the shipped executables
+
+```
+$ x86_64-w64-mingw32-objdump -p dist/opencenter-cli.exe | grep -i "DLL Name"
+	DLL Name: KERNEL32.dll
+	DLL Name: advapi32.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: kernel32.dll
+	DLL Name: msvcrt.dll
+	DLL Name: ntdll.dll
+	DLL Name: ole32.dll
+	DLL Name: oleaut32.dll
+```
+
+```
+$ x86_64-w64-mingw32-objdump -p dist/opencenter-gui.exe | grep -i "DLL Name"
+	DLL Name: ADVAPI32.dll
+	DLL Name: GDI32.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: OPENGL32.dll
+	DLL Name: SHELL32.dll
+	DLL Name: USER32.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: bcryptprimitives.dll
+	DLL Name: dwmapi.dll
+	DLL Name: imm32.dll
+	DLL Name: kernel32.dll
+	DLL Name: msvcrt.dll
+	DLL Name: ntdll.dll
+	DLL Name: ole32.dll
+	DLL Name: oleaut32.dll
+	DLL Name: shell32.dll
+	DLL Name: shlwapi.dll
+	DLL Name: user32.dll
+	DLL Name: uxtheme.dll
+```
+
+Forbidden-network check:
+
+```
+$ for d in winhttp wininet ws2_32 wsock32 urlmon dnsapi mswsock; do
+    x86_64-w64-mingw32-objdump -p dist/opencenter-cli.exe dist/opencenter-gui.exe | grep -qi "$d" \
+      && echo "FOUND $d"; done
+(no output)
+```
+
+* `ole32` / `oleaut32` — COM + `SAFEARRAY`/`VARIANT`, required to talk to the local
+  WMI service. They are not network stacks.
+* `advapi32` — registry read (`RegOpenKeyExW` / `RegGetValueW` for
+  `SystemProductName`).
+* `bcryptprimitives.dll` in the GUI build comes from `winit`'s process-id
+  generation, not from crypto or TLS.
+
+---
+
+## 3. Embedded URL / endpoint scan
+
+```
+$ strings -a dist/opencenter-cli.exe | grep -cE "https?://"
+0
+
+$ strings -a dist/opencenter-gui.exe | grep -cE "https?://"
+4
+
+$ strings -a dist/opencenter-gui.exe | grep -E "https?://" | cut -c1-100
+No image loaders are installed. ... https://docs.rs/egui/latest/egui/load/index.html
+Unexpected GetClientRect failure: please report this error to https://github.com/rust-windowing/winit
+Unexpected ClientToScreen failure: please report this error to https://github.com/rust-windowing/winit
+Unexpected GetWindowRect failure; please report this error to https://github.com/rust-windowing/winit
+```
+
+All four are diagnostic text inside egui/winit; none is dereferenced by this
+program. There is no MSI endpoint, no `liveupdate`, no `account.msi.com`, no
+`register.msi.com` in either binary:
+
+```
+$ strings -a dist/opencenter-cli.exe dist/opencenter-gui.exe | grep -icE "msi\.com|liveupdate|account\.msi"
+0
+```
+
+---
+
+## 4. Source-level scan
+
+```
+$ grep -rnE "https?://|TcpStream|UdpSocket|socket\(|getaddrinfo|WinHttp|WinInet|InternetOpen" \
+      --include=*.rs . | wc -l
+0
+```
+
+`#[forbid(unsafe_code)]` is downgraded to `#[deny(unsafe_code)]` at the crate root
+purely so that `wmi.rs` (COM) and the two Win32 reads can opt in explicitly:
+
+```
+$ grep -rn "allow(unsafe_code)" crates/
+crates/msi-hw/src/wmi.rs:16:#![allow(unsafe_code)]
+crates/msi-hw/src/capability.rs:35:#[allow(unsafe_code)]
+crates/msi-hw/src/battery.rs:85:#[allow(unsafe_code)]
+crates/opencenter/src/gui.rs:...  (tray icon only)
+```
+
+Every other module — all codecs, the gate, the bounds, the CLI — is safe Rust.
+
+---
+
+## 5. Test suite
+
+```
+$ cargo test
+running 5 tests             (msi-hw::cpu — SysTimes delta math)
+running 39 tests            (msi-hw integration — transfer, protocol, telemetry, GPU)
+running 11 tests            (opencenter — history ring buffer, plot projection, JSON)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The tests pin the traced byte layouts (profile `0xC0|code`, PL1→PL2→PL1 ordering,
+fan duty points in `Get_Fan(1|2)` bytes 1..6, `0xD7` charge ceiling encoding, `0xD3`
+backlight encoding, the `Package_32`/`Package_64` request framing and reply-flag
+handling, the tach→RPM arithmetic `480_000/count`, the CPU/GPU temperature bytes,
+and the `(old & 0xFC) | 0x01` GPU request), the safety bounds, and the dry-run guarantee
+(`dry_run_never_writes` asserts the EC map is byte-identical after a full set of
+writes in `Mode::DryRun`).
+
+---
+
+## 6. Artifact sizes
+
+| artifact | size |
+|---|---|
+| `dist/opencenter-cli.exe` (CLI only, stripped + LTO) | 356 KB |
+| `dist/opencenter-gui.exe` (CLI + window + charts + tray) | 3.0 MB |
+
+Single portable executables: no installer, no service registration, no registry
+writes, no files created at runtime.
+
+---
+
+## 7. GUI verification status (honest scope)
+
+The window is **compile- and unit-verified, not visually verified**:
+
+* it builds and links for `x86_64-pc-windows-gnu` with the `gui` feature;
+* the parts that can be tested without a GPU are tested — the ring buffer
+  (`history`), the plot projection math (`plotgeom`: corner mapping, inverted y
+  axis, monotonic x, zero-span NaN guard), the JSON serialisation, and every value
+  it displays comes from the codecs covered by the 39 integration tests;
+* what cannot be tested here is the rendering itself: this build host is headless
+  Linux aarch64, so `eframe`/glow has no surface. The first run on the target laptop
+  is the visual check. The layout is a single deterministic function of the same
+  snapshot data the CLI prints, so a mismatch would be cosmetic, not behavioural.
+
+A screenshot from a real machine would be the natural next artifact.

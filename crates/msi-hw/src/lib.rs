@@ -1,0 +1,413 @@
+//! `msi-hw` — offline hardware abstraction for MSI laptops.
+//!
+//! Reverse engineered from MSI Center 2.0.76.0; every register, method name and
+//! data length is traced to a decompiled call site (see
+//! `REVERSE_ENGINEERING_SPEC.md`).
+//!
+//! Design rules:
+//!
+//! * No networking of any kind — the crate has no HTTP, socket, TLS or updater
+//!   dependency, and no URL literal.
+//! * No kernel driver and no port I/O: only the ACPI WMI interface the vendor
+//!   itself uses (`root\WMI`, `MSI_ACPI`).
+//! * Writes are opt-in: [`gate::Mode::DryRun`] is the default everywhere.
+//! * Bounds are enforced before a value can reach the EC.
+
+#![deny(unsafe_code)]
+#![cfg_attr(
+    all(windows, not(debug_assertions)),
+    warn(clippy::pedantic, clippy::nursery)
+)]
+
+pub mod autostart;
+pub mod battery;
+pub mod cpu;
+pub mod capability;
+pub mod error;
+pub mod fan;
+pub mod gate;
+pub mod gpu;
+pub mod keyboard;
+pub mod power;
+pub mod profile;
+pub mod regs;
+pub mod telemetry;
+pub mod wire;
+pub mod transport;
+
+#[cfg(windows)]
+pub mod wmi;
+
+pub use error::{Abi, Error, OutOfRange, Result};
+pub use gate::{Gated, Mode};
+pub use transport::EcBus;
+
+/// Fail-closed transport used on non-Windows hosts and when the ACPI interface is
+/// absent. Every call reports the reason; nothing is ever faked.
+pub struct Unavailable {
+    reason: &'static str,
+}
+
+impl Unavailable {
+    pub fn new(reason: &'static str) -> Self {
+        Unavailable { reason }
+    }
+}
+
+impl EcBus for Unavailable {
+    fn abi(&self) -> Abi {
+        Abi::Legacy
+    }
+
+    fn call(&mut self, _method: regs::Method, _param: u8, _data: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Unsupported(self.reason))
+    }
+
+    fn call_bare(&mut self, _method: regs::Method) -> Result<Vec<u8>> {
+        Err(Error::Unsupported(self.reason))
+    }
+
+    fn describe(&self) -> String {
+        format!("unavailable: {}", self.reason)
+    }
+}
+
+/// High-level facade: one object that owns a bus and enforces the mode.
+pub struct Hardware<B: EcBus> {
+    bus: B,
+    mode: Mode,
+    pl_max: u16,
+    actions: Vec<gate::Action>,
+}
+
+/// Result of a write attempt: what was sent, and whether it was verified.
+#[derive(Debug, Clone)]
+pub struct WriteReport {
+    pub applied: bool,
+    pub actions: Vec<gate::Action>,
+    /// `None` in dry-run, `Some(true)` only after a successful read-back.
+    pub verified: Option<bool>,
+    pub detail: String,
+}
+
+impl<B: EcBus + 'static> Hardware<B> {
+    pub fn new(bus: B, mode: Mode) -> Self {
+        Hardware {
+            bus,
+            mode,
+            pl_max: regs::limits::POWER_MAX_DEFAULT_W,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Mutable access to the underlying bus (used for read-only helpers).
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Raise or lower the ceiling accepted for PL1/PL2.
+    pub fn set_pl_max(&mut self, pl_max: u16) {
+        self.pl_max = pl_max.clamp(regs::limits::POWER_MIN_W, 400);
+    }
+
+    pub fn with_pl_max(mut self, pl_max: u16) -> Self {
+        self.pl_max = pl_max.clamp(regs::limits::POWER_MIN_W, 400);
+        self
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn abi(&self) -> Abi {
+        self.bus.abi()
+    }
+
+    pub fn describe(&self) -> String {
+        self.bus.describe()
+    }
+
+    pub fn capabilities(&self) -> capability::Capabilities {
+        capability::Capabilities::from_abi(self.bus.abi())
+    }
+
+    pub fn snapshot(&mut self) -> Result<telemetry::Snapshot> {
+        telemetry::snapshot(&mut self.bus)
+    }
+
+    /// Snapshot with an explicit fan count (from `Fan.txt`), so fan 3/4 are only
+    /// reported when the chassis actually has them.
+    pub fn snapshot_for(&mut self, fan_count: u8) -> Result<telemetry::Snapshot> {
+        telemetry::snapshot_with_fans(&mut self.bus, fan_count)
+    }
+
+    pub fn probe(&mut self) -> Vec<(String, u8, Vec<u8>, Option<String>)> {
+        telemetry::probe(&mut self.bus)
+    }
+
+    fn gated<F, T>(&mut self, f: F) -> Result<(T, Vec<gate::Action>, usize)>
+    where
+        F: FnOnce(&mut Gated<'_, B>) -> Result<T>,
+    {
+        let mut gated = Gated::new(&mut self.bus, self.mode);
+        let out = f(&mut gated);
+        let actions = gated.take_actions();
+        let suppressed = gated.suppressed();
+        let value = out?;
+        self.actions.extend(actions.iter().cloned());
+        Ok((value, actions, suppressed))
+    }
+
+    pub fn set_profile(&mut self, p: profile::Profile) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| profile::write(g, p))?;
+        let verified = if self.mode.is_apply() {
+            Some(profile::read(&mut self.bus)?.profile == Some(p))
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!("profile {} active (EC 0xD2 = 0x{value:02X})", p.name()),
+            Some(false) => format!("wrote 0x{value:02X} but EC 0xD2 read back a different profile"),
+            None => format!(
+                "would write 0x{value:02X} to EC 0xD2 ({} write(s) suppressed)",
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn set_power_limits(&mut self, pl1: u16, pl2: u16) -> Result<WriteReport> {
+        let pl_max = self.pl_max;
+        let (seq, actions, suppressed) = self.gated(|g| power::write_limits(g, pl1, pl2, pl_max))?;
+        let verified = if self.mode.is_apply() {
+            Some(power::verify(&mut self.bus, pl1 as u8, pl2 as u8).is_ok())
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!("PL1 = {pl1} W, PL2 = {pl2} W verified"),
+            Some(false) => format!("wrote PL1 = {pl1} W / PL2 = {pl2} W, read-back mismatch"),
+            None => format!(
+                "would write {} ({} suppressed)",
+                seq.iter()
+                    .map(|(o, v)| format!("EC 0x{o:02X}=0x{v:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn set_cooler_boost(&mut self, on: bool) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| fan::set_cooler_boost(g, on))?;
+        let verified = if self.mode.is_apply() {
+            Some(fan::read_cooler_boost(&mut self.bus)?.enabled == on)
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!("Cooler Boost {} (EC 0x98 = 0x{value:02X})", state(on)),
+            Some(false) => "wrote EC 0x98 but read-back disagreed".to_string(),
+            None => format!(
+                "would set EC 0x98 = 0x{value:02X} ({}) ({} suppressed)",
+                state(on),
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn set_fan_curve(
+        &mut self,
+        index: u8,
+        points: &[u8; regs::limits::FAN_CURVE_POINTS],
+    ) -> Result<WriteReport> {
+        let (seq, actions, suppressed) = self.gated(|g| fan::write_curve(g, index, points))?;
+        let verified = if self.mode.is_apply() {
+            Some(fan::custom_curve_active(&mut self.bus).unwrap_or(false))
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!(
+                "fan {index} curve {:?} written, custom curve enabled (EC 0xD4 = 0x{:02X})",
+                points,
+                seq.last().copied().unwrap_or(0)
+            ),
+            Some(false) => "curve written but the custom-curve flag did not stick".to_string(),
+            None => format!(
+                "would write fan {index} curve {:?} and enable EC 0xD4 bit7 ({} suppressed)",
+                points, suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn restore_auto_curve(&mut self) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| fan::restore_auto_curve(g))?;
+        let detail = if self.mode.is_apply() {
+            format!("EC 0xD4 = 0x{value:02X}, EC curves restored")
+        } else {
+            format!(
+                "would clear EC 0xD4 bit7 (0x{value:02X}) ({} suppressed)",
+                suppressed
+            )
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified: None,
+            detail,
+        })
+    }
+
+    pub fn set_charge_limit(&mut self, percent: u8, enabled: bool) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| battery::write(g, percent, enabled))?;
+        let verified = if self.mode.is_apply() {
+            Some(battery::verify(&mut self.bus, percent, enabled).is_ok())
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!(
+                "charge ceiling {percent}% {} verified (EC 0xD7 = 0x{value:02X})",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+            Some(false) => "wrote EC 0xD7 but read-back mismatched".to_string(),
+            None => format!(
+                "would write EC 0xD7 = 0x{value:02X} ({}% {}) ({} suppressed)",
+                percent,
+                if enabled { "enabled" } else { "disabled" },
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn set_backlight(&mut self, level: u8, enabled: bool) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| keyboard::write(g, level, enabled))?;
+        let verified = if self.mode.is_apply() {
+            Some(keyboard::verify(&mut self.bus, level, enabled).is_ok())
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!("backlight level {level} verified (EC 0xD3 = 0x{value:02X})"),
+            Some(false) => "wrote EC 0xD3 but read-back mismatched".to_string(),
+            None => format!(
+                "would write EC 0xD3 = 0x{value:02X} (level {level}) ({} suppressed)",
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    /// Read the GPU / display-path state (no writes).
+    pub fn gpu_state(&mut self) -> Result<gpu::GpuState> {
+        gpu::read(&mut self.bus)
+    }
+
+    /// Legacy "switch to the discrete GPU" request (`EC 0xD1`).
+    ///
+    /// The vendor pairs this with an S5 shutdown so the firmware can re-train the
+    /// display path; the caller is responsible for the restart.
+    pub fn request_discrete_gpu(&mut self) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| gpu::request_discrete(g))?;
+        let verified = if self.mode.is_apply() {
+            Some(gpu::read(&mut self.bus)?.discrete_requested())
+        } else {
+            None
+        };
+        let detail = match verified {
+            Some(true) => format!(
+                "discrete-GPU request written (EC 0xD1 = 0x{value:02X}) — a restart is required"
+            ),
+            Some(false) => "wrote EC 0xD1 but the request bit did not stick".to_string(),
+            None => format!(
+                "would write EC 0xD1 = 0x{value:02X} (discrete-GPU request) ({} suppressed)",
+                suppressed
+            ),
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail,
+        })
+    }
+
+    pub fn set_dynamic_boost(&mut self, watts: u8) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| power::set_dynamic_boost(g, watts))?;
+        let detail = if self.mode.is_apply() {
+            format!("dynamic boost {watts} W enabled (EC 0x60 = 0x{value:02X})")
+        } else {
+            format!(
+                "would write EC 0x60 = 0x{value:02X} ({watts} W) ({} suppressed)",
+                suppressed
+            )
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified: None,
+            detail,
+        })
+    }
+
+    pub fn set_thermal_target(&mut self, celsius: u8) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| power::set_thermal_target(g, celsius))?;
+        let detail = if self.mode.is_apply() {
+            format!("thermal target {celsius} °C (EC 0x61 = 0x{value:02X})")
+        } else {
+            format!(
+                "would write EC 0x61 = 0x{value:02X} ({celsius} °C) ({} suppressed)",
+                suppressed
+            )
+        };
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified: None,
+            detail,
+        })
+    }
+}
+
+fn state(on: bool) -> &'static str {
+    if on {
+        "enabled"
+    } else {
+        "disabled"
+    }
+}
