@@ -17,7 +17,7 @@ use crate::regs::{ec, limits};
 use crate::transport::EcBus;
 
 /// Decoded `EC 0xD7`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChargeLimit {
     pub raw: u8,
     /// Ceiling in percent (0..=100).

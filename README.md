@@ -18,19 +18,56 @@ Download **`OpenCenter-1.0.0-setup.exe`** from the release page and run it.
 
 * installs to `%PROGRAMFILES%\OpenCenter`, one `opencenter.exe`, no third-party DLLs;
 * components: desktop shortcut, Start-menu entries, and **“Start OpenCenter when
-  Windows starts”** (default on — machine-wide `HKLM\…\Run`, launches `--minimized`
-  into the notification area);
+  Windows starts”** (default on — registered as a logon **scheduled task** with
+  `RunLevel=Highest`, so it starts elevated with no UAC prompt, minimised to the tray);
 * silent install: `OpenCenter-1.0.0-setup.exe /S`, custom directory: `… /S /D=C:\Tools\OpenCenter`;
 * uninstall keeps `%APPDATA%\OpenCenter\settings.ini` so your preferences survive;
-* no admin is needed *after* install: the app itself has a per-user “start with
-  Windows” toggle in Settings (`HKCU\…\Run`), independent of the installer's
-  machine-wide entry.
+* the window runs **elevated** (the ACPI WMI methods are not reachable from a filtered
+  token). The same toggle lives in Settings → Startup;
+* the console binary `opencenter-cli.exe` is installed alongside for scripting and is
+  never needed for normal use.
 
 **GUI first.** Double-clicking `opencenter.exe` opens the window. The CLI is the same
 binary with a subcommand — `opencenter status`, `opencenter --help`. If you only ever
 click the icon, you never need the terminal.
 
 ---
+
+## Which interface it uses
+
+MSI laptops do not all expose the same ACPI surface, so the app probes and picks:
+
+| Transport | What it is | Selected when |
+|---|---|---|
+| `ACPI WMI v2 / v3` | class `MSI_ACPI` in `root\WMI`, method table (`GetData`/`SetData`/`GetFan`/`GetTemperature`…), `Package_32`/`Package_64` buffers | `Get_WMI` answers and reports ABI ≥ 2 |
+| `legacy property interface` | classes `MSI_System`, `MSI_AP`, `MSI_CPU`, `MSI_VGA`, `MSI_Device`, `MSI_Software`, addressed by instance ordinal | `SELECT * FROM MSI_AP` returns rows and `MSI_ACPI` is absent |
+
+That is the vendor's own order of preference (`MSIAPService/Service1.cs:524`, `:790`).
+The status bar always names the transport in use, and anything the chosen transport
+cannot serve is listed under **“N feature(s) unavailable”** rather than shown as a
+fabricated zero. On the legacy interface temperatures, fan RPM, fan curves and the
+performance profile work; power limits, Cooler Boost, the charge ceiling and the
+backlight are reported as unavailable because the vendor drives those through EC
+access that needs a kernel driver (`findings/v1-interface.md`).
+
+## Troubleshooting
+
+Open **Settings → Diagnostics → Show diagnostics**. It prints the transport it chose,
+whether the process is elevated, the exact HRESULT of every failed call, and a live
+inventory of every `MSI_*` class in `root\WMI` with its instance count. Typical causes:
+
+| Symptom | Meaning |
+|---|---|
+| `handshake failed (0x80070005 access denied)` | not elevated — the app must run as administrator |
+| `class lookup failed (0x80041010 invalid class)` | this firmware has no `MSI_ACPI`; the legacy probe takes over |
+| `instance query failed (0x80041002)` | the class exists but exposes no instances |
+| `namespace connection failed (0x8004100E)` | the WMI service itself is unhealthy |
+| `no ACPI interface` | neither transport answered — the machine is not an MSI notebook, or WMI is disabled |
+
+No MSI service is required. The WMI classes come from the firmware (ACPI `PNP0C14`),
+not from MSI's services; MSI's services are only a broker so *their* UI can run
+unelevated. OpenCenter asks for elevation instead, which is why it has no service, no
+pipe and no driver to install.
 
 ## What it does
 

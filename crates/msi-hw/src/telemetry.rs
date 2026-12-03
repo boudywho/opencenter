@@ -28,6 +28,10 @@ pub struct Snapshot {
     pub temps: Temps,
     /// Fan tachometers in RPM, index 0 = CPU, 1 = GPU, 2/3 = chassis.
     pub fan_rpm: Vec<Option<u32>>,
+    /// How many fan slots actually answered — measured, never assumed.
+    pub fan_presence: FanPresence,
+    /// Features this transport could not read, and why. Shown, never hidden.
+    pub warnings: Vec<String>,
     /// CPU/GPU fan-curve temperature breakpoints (`Get_Temperature(1|2)`).
     pub cpu_curve_temps: [u8; 6],
     pub gpu_curve_temps: [u8; 6],
@@ -81,6 +85,54 @@ pub fn tach_to_rpm(hi: u8, lo: u8) -> Option<u32> {
 ///
 /// `fan_count` limits how many of the four are reported; the vendor only reads
 /// bytes 4..8 when `FanCount > 2` / `== 4` (PerformanceMonitor.cs:2051-2062).
+/// What the tachometer block says about how many fans exist.
+///
+/// This is *measured*, not assumed: the model tables only list some machines, so the
+/// app must never print a fan count it did not observe. A slot counts as present when
+/// its 16-bit counter is neither `0x0000` (never driven) nor `0xFFFF` (no device).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FanPresence {
+    /// Per-slot presence, index 0 = CPU, 1 = GPU, 2/3 = auxiliary.
+    pub slots: [bool; 4],
+    /// Number of present slots.
+    pub count: u8,
+    /// Raw bytes as read, so a wrong guess can be diagnosed instead of hidden.
+    pub raw: [u8; 8],
+}
+
+impl FanPresence {
+    /// Interpret a `Get_Fan(0)` reply.
+    pub fn from_block(block: &[u8]) -> FanPresence {
+        let mut slots = [false; 4];
+        let mut raw = [0u8; 8];
+        let n = block.len().min(8);
+        raw[..n].copy_from_slice(&block[..n]);
+        let mut count = 0u8;
+        for i in 0..4usize {
+            let hi = block.get(i * 2).copied().unwrap_or(0);
+            let lo = block.get(i * 2 + 1).copied().unwrap_or(0);
+            let counter = ((hi as u16) << 8) | lo as u16;
+            let present = counter != 0x0000 && counter != 0xFFFF;
+            slots[i] = present;
+            if present {
+                count += 1;
+            }
+        }
+        FanPresence { slots, count, raw }
+    }
+
+    /// Iterate the indices that are present.
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..4).filter(move |i| self.slots[*i])
+    }
+}
+
+/// Measure which fan slots respond, without assuming a model table entry.
+pub fn measure_fan_presence<B: EcBus>(bus: &mut B) -> Result<FanPresence> {
+    let block = bus.read_block(Method::GetFan, 0, 8)?;
+    Ok(FanPresence::from_block(&block))
+}
+
 pub fn read_fan_tach<B: EcBus>(bus: &mut B, fan_count: u8) -> Result<Vec<Option<u32>>> {
     let block = bus.read_block(Method::GetFan, 0, 8)?;
     let mut out = Vec::with_capacity(4);
@@ -121,16 +173,38 @@ pub fn snapshot<B: EcBus>(bus: &mut B) -> Result<Snapshot> {
 }
 
 /// Snapshot with an explicit fan count (from `Fan.txt`, default 4).
-pub fn snapshot_with_fans<B: EcBus>(bus: &mut B, fan_count: u8) -> Result<Snapshot> {
+/// Use a value, or record why it is unavailable and fall back to the default.
+fn read_or_warn<T: Default>(r: Result<T>, what: &str, warnings: &mut Vec<String>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("{what}: {e}"));
+            T::default()
+        }
+    }
+}
+
+/// Full snapshot.
+///
+/// `requested_fans` is a *hint* only (the user's override or a `Fan.txt` entry); the
+/// reported fan count always comes from what the tachometer block actually returns, so
+/// a model table can never make the UI claim a fan that does not exist.
+pub fn snapshot_with_fans<B: EcBus>(bus: &mut B, requested_fans: u8) -> Result<Snapshot> {
     let wmi_version = read_wmi_version(bus).unwrap_or((0, 0));
     let ec_firmware = read_ec_string(bus).unwrap_or_default();
 
+    let mut warnings: Vec<String> = Vec::new();
+    // Core state: without the profile byte there is nothing meaningful to show.
     let shift = profile::read(bus)?;
-    let power = power::read(bus)?;
-    let cooler_boost = fan::read_cooler_boost(bus)?;
+    // Everything below degrades to "unknown" with a named reason. The legacy property
+    // transport genuinely cannot serve several of these (see findings/v1-interface.md),
+    // and a UI that refused to show temperatures because the backlight offset is
+    // unavailable would be useless — but silently showing 0 would be a lie.
+    let power = read_or_warn(power::read(bus), "power limits", &mut warnings);
+    let cooler_boost = read_or_warn(fan::read_cooler_boost(bus), "cooler boost", &mut warnings);
     let custom_curve = fan::custom_curve_active(bus).unwrap_or(false);
-    let keyboard = keyboard::read(bus)?;
-    let charge = battery::read(bus)?;
+    let keyboard = read_or_warn(keyboard::read(bus), "keyboard backlight", &mut warnings);
+    let charge = read_or_warn(battery::read(bus), "charge ceiling", &mut warnings);
 
     let mut fans = Vec::new();
     for idx in 0..4u8 {
@@ -139,8 +213,14 @@ pub fn snapshot_with_fans<B: EcBus>(bus: &mut B, fan_count: u8) -> Result<Snapsh
         }
     }
 
-    let temps = read_temperatures(bus).unwrap_or_default();
-    let fan_rpm = read_fan_tach(bus, fan_count).unwrap_or_default();
+    let temps = read_or_warn(read_temperatures(bus), "temperatures", &mut warnings);
+    let fan_presence = measure_fan_presence(bus).unwrap_or_default();
+    let fan_rpm = {
+        // Always read all four slots; absent ones come back as `None`.
+        let rpm = read_fan_tach(bus, 4).unwrap_or_default();
+        let _ = requested_fans;
+        rpm
+    };
     let cpu_curve_temps = read_curve_temps(bus, 1).unwrap_or([0; 6]);
     let gpu_curve_temps = read_curve_temps(bus, 2).unwrap_or([0; 6]);
 
@@ -158,6 +238,8 @@ pub fn snapshot_with_fans<B: EcBus>(bus: &mut B, fan_count: u8) -> Result<Snapsh
         os_battery: battery::os_status(),
         temps,
         fan_rpm,
+        fan_presence,
+        warnings,
         cpu_curve_temps,
         gpu_curve_temps,
         raw_blocks: Vec::new(),

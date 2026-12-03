@@ -1,12 +1,12 @@
 ;==============================================================================
-;  OpenCenter 1.0.0 -- Windows installer
+;  OpenCenter 1.1.0 -- Windows installer
 ;------------------------------------------------------------------------------
 ;  NSIS 3.08 / Modern UI 2
 ;
 ;  Build:   scripts/build-installer.sh
 ;  Manual:  makensis -V2 installer/opencenter.nsi   (from the repo root)
 ;
-;  Output:  dist/OpenCenter-1.0.0-setup.exe
+;  Output:  dist/OpenCenter-1.1.0-setup.exe
 ;
 ;  Notes:
 ;   * ANSI build (Unicode false) on purpose: the payload is a portable
@@ -20,7 +20,7 @@
 Unicode false
 
 !define PRODUCT_NAME      "OpenCenter"
-!define PRODUCT_VERSION   "1.0.0"
+!define PRODUCT_VERSION   "1.1.0"
 !define PRODUCT_PUBLISHER "boudywho"
 !define PRODUCT_EXE       "opencenter.exe"
 !define PRODUCT_COPYRIGHT "Copyright (C) 2026 boudywho"
@@ -30,6 +30,8 @@ Unicode false
 
 !define UNINST_KEY        "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define RUN_KEY           "Software\Microsoft\Windows\CurrentVersion\Run"
+!define TASK_NAME         "OpenCenter"
+!define CLI_EXE           "opencenter-cli.exe"
 !define DIST_DIR          "..\dist"
 !define LICENSE_FILE      "LICENSE.txt"
 
@@ -48,7 +50,7 @@ ShowUninstDetails show
 ;------------------------------------------------------------------------------
 ; Version resource (installer and uninstaller)
 ;------------------------------------------------------------------------------
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey /LANG=1033 "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Setup - offline MSI hardware controls"
@@ -129,6 +131,10 @@ Section "!${PRODUCT_NAME} (required)" SecCore
   SetOverwrite on
   File "${DIST_DIR}\${PRODUCT_EXE}"
 
+  ; The console front end (same code, plain stdout). Optional because the window is
+  ; the product; it is only added by the component below.
+  File /nonfatal "${DIST_DIR}\${CLI_EXE}"
+
   ; Optional vendor table: packed only when it exists at build time and only
   ; when it is non-empty (an empty table is useless -- the app would parse zero
   ; model rows either way). It never replaces a Fan.txt the user put there.
@@ -140,9 +146,11 @@ Section "!${PRODUCT_NAME} (required)" SecCore
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Drop a stale per-machine autostart value first so that an upgrade with the
-  ; autostart component unticked really ends up without it.
+  ; Upgrades: drop whatever an older version registered (1.0.0 used a Run-key
+  ; value), so unticking the autostart component really leaves nothing behind.
   DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
+  nsExec::Exec 'schtasks /Delete /TN "${TASK_NAME}" /F'
+  Pop $0
 
   ; Add/Remove Programs entry
   WriteRegStr   HKLM "${UNINST_KEY}" "DisplayName"          "${PRODUCT_NAME}"
@@ -160,6 +168,9 @@ SectionEnd
 ;------------------------------------------------------------------------------
 ; Desktop shortcut
 ;------------------------------------------------------------------------------
+; The CLI binary is installed with the core package (one extra 380 KiB file, no
+; shortcuts, no PATH entry). It is documented in the README as optional tooling.
+
 Section "Desktop shortcut" SecDesktop
   SetShellVarContext all
   CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}" "" \
@@ -191,7 +202,17 @@ SectionEnd
 ; are independent (documented in installer/README.md).
 ;------------------------------------------------------------------------------
 Section "Start ${PRODUCT_NAME} when Windows starts" SecAutostart
-  WriteRegStr HKLM "${RUN_KEY}" "${PRODUCT_NAME}" '"$INSTDIR\${PRODUCT_EXE}" --minimized'
+  ; A Run-key entry would launch the app with a filtered token, and the ACPI WMI
+  ; methods need administrator. A logon task with RunLevel=Highest starts it elevated
+  ; with no UAC prompt — the same effect MSI gets from its SYSTEM service, without
+  ; installing a service.
+  DetailPrint "Registering the logon task..."
+  nsExec::ExecToLog 'schtasks /Create /TN "${TASK_NAME}" /TR "\"$INSTDIR\${PRODUCT_EXE}\" --minimized" /SC ONLOGON /RL HIGHEST /F'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "schtasks returned $0 - falling back to the Run key (UAC prompt at logon)."
+    WriteRegStr HKLM "${RUN_KEY}" "${PRODUCT_NAME}" '"$INSTDIR\${PRODUCT_EXE}" --minimized'
+  ${EndIf}
 SectionEnd
 
 ;------------------------------------------------------------------------------
@@ -242,6 +263,9 @@ FunctionEnd
 ; Autostart value + Add/Remove Programs registration.
 Function un.RemoveRegistry
   DeleteRegValue HKLM "${RUN_KEY}" "${PRODUCT_NAME}"
+  DetailPrint "Removing the logon task..."
+  nsExec::Exec 'schtasks /Delete /TN "${TASK_NAME}" /F'
+  Pop $0
   DeleteRegKey  HKLM "${UNINST_KEY}"
 FunctionEnd
 

@@ -23,6 +23,7 @@ pub mod autostart;
 pub mod battery;
 pub mod cpu;
 pub mod capability;
+pub mod diag;
 pub mod error;
 pub mod fan;
 pub mod gate;
@@ -34,6 +35,8 @@ pub mod regs;
 pub mod telemetry;
 pub mod wire;
 pub mod transport;
+pub mod v1;
+pub mod v1_map;
 
 #[cfg(windows)]
 pub mod wmi;

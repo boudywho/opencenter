@@ -47,7 +47,7 @@ impl FanBlock {
 }
 
 /// Cooler Boost state read from `EC 0x98` bit 7.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoolerBoost {
     pub enabled: bool,
     pub raw: u8,

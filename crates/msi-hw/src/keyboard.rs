@@ -18,7 +18,7 @@ use crate::regs::{ec, limits, Method};
 use crate::transport::EcBus;
 
 /// Decoded `EC 0xD3`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Backlight {
     pub raw: u8,
     pub level: u8,

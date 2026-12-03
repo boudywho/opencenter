@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the OpenCenter Windows installer (dist/OpenCenter-1.0.0-setup.exe).
+# Build the OpenCenter Windows installer (dist/OpenCenter-1.1.0-setup.exe).
 #
 #   scripts/build-installer.sh
 #
@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 readonly TARGET="x86_64-pc-windows-gnu"
 readonly PROFILE="release"
 readonly APP_NAME="opencenter"
@@ -35,6 +35,8 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 readonly DIST_DIR="${REPO_ROOT}/dist"
 readonly SRC_EXE="${REPO_ROOT}/target/${TARGET}/${PROFILE}/${APP_NAME}.exe"
 readonly DIST_EXE="${DIST_DIR}/${APP_NAME}.exe"
+readonly SRC_CLI="${REPO_ROOT}/target/${TARGET}/${PROFILE}/${APP_NAME}-cli.exe"
+readonly DIST_CLI="${DIST_DIR}/${APP_NAME}-cli.exe"
 readonly FAN_FILE="${DIST_DIR}/Fan.txt"
 readonly NSI_FILE="${REPO_ROOT}/installer/opencenter.nsi"
 readonly SETUP_FILE="${DIST_DIR}/${SETUP_NAME}"
@@ -56,6 +58,11 @@ cargo build --release --target "${TARGET}" --features gui
 [ -f "${SRC_EXE}" ] || die "cargo reported success but ${SRC_EXE} is missing."
 mkdir -p "${DIST_DIR}"
 cp -f "${SRC_EXE}" "${DIST_EXE}"
+# The console front end ships as an optional component; the window is the product.
+if [ -f "${SRC_CLI}" ]; then
+  cp -f "${SRC_CLI}" "${DIST_CLI}"
+  printf '    CLI payload: %s\n' "${DIST_CLI}"
+fi
 step "Payload: ${DIST_EXE} ($(stat -c '%s' "${DIST_EXE}") bytes)"
 
 # --- optional Fan.txt --------------------------------------------------------

@@ -520,3 +520,29 @@ fn package_methods_have_no_parameter_prefix() {
     assert_eq!(buf.len(), 16);
     assert_eq!(buf, payload, "no param byte, payload starts at 0");
 }
+
+#[test]
+fn fan_presence_is_measured_not_assumed() {
+    use msi_hw::telemetry::FanPresence;
+
+    // One spinning fan, three empty slots: what a single-fan laptop reports.
+    let one = FanPresence::from_block(&[0x01, 0x90, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(one.count, 1, "one slot carries a counter");
+    assert_eq!(one.indices().collect::<Vec<_>>(), vec![0]);
+
+    // Two fans.
+    let two = FanPresence::from_block(&[0x01, 0x90, 0x00, 0xC8, 0, 0, 0, 0]);
+    assert_eq!(two.count, 2);
+
+    // All four populated.
+    let four = FanPresence::from_block(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(four.count, 4);
+
+    // A slot reading 0xFFFF means "no device", not a 65535 count.
+    let saturated = FanPresence::from_block(&[0xFF, 0xFF, 0x01, 0x90, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(saturated.count, 1);
+    assert_eq!(saturated.indices().collect::<Vec<_>>(), vec![1]);
+
+    // An empty block must not panic and must report zero, never a guess.
+    assert_eq!(FanPresence::from_block(&[]).count, 0);
+}

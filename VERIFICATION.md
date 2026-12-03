@@ -150,12 +150,14 @@ Every other module — all codecs, the gate, the bounds, the CLI — is safe Rus
 
 ```
 $ cargo test
-running 18 tests            (msi-hw lib — SysTimes math, autostart quoting)
-running 39 tests            (msi-hw integration — transfer, protocol, telemetry, GPU)
-running 15 tests            (opencenter — history, plot projection, JSON, settings)
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 70 tests            (msi-hw lib — protocol, v1 translation, diagnostics, autostart)
+running 40 tests            (msi-hw integration — transfer, codecs, telemetry, GPU)
+running 19 tests            (opencenter — history, plot projection, JSON, settings, task, backend)
+running 3 tests             (opencenter-cli — command parsing)
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 The tests pin the traced byte layouts (profile `0xC0|code`, PL1→PL2→PL1 ordering,
@@ -240,3 +242,20 @@ What the installer does, and how it was checked:
 The installer itself was not executed here (it is a Windows binary); the script was
 compiled by `makensis` and its payload extracted and hashed, which is the strongest
 check available off-Windows.
+
+---
+
+## 9. 1.1.0 packaging checks
+
+| check | command | result |
+|---|---|---|
+| no console window | `x86_64-w64-mingw32-objdump -p dist/opencenter.exe \| grep Subsystem` | `00000002 (Windows GUI)` |
+| CLI kept as console | same on `dist/opencenter-cli.exe` | `00000003 (Windows CUI)` |
+| elevation requested | `strings -a dist/opencenter.exe \| grep -c requireAdministrator` | `1` |
+| both binaries packaged | `7z l dist/OpenCenter-1.1.0-setup.exe` | `opencenter.exe` 3,241,472 B + `opencenter-cli.exe` 385,024 B |
+| autostart is a highest-privilege logon task | `grep schtasks installer/opencenter.nsi` | `/SC ONLOGON /RL HIGHEST /F`, removed on uninstall |
+| fan count is measured | `mani-hw` test `fan_presence_is_measured_not_assumed` | 1-fan, 2-fan, 4-fan, `0xFFFF` and empty-block cases |
+
+The transport fallback is covered by `backend::tests` (label/`is_hardware`) and by the
+`v1` translation tests driven through a recording port; the live WMI calls themselves
+cannot be exercised on this build host.

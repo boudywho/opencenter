@@ -13,6 +13,8 @@ use msi_hw::{
     battery, capability, cpu, fan, profile, regs, EcBus, Error, Hardware, WriteReport,
 };
 
+use crate::backend::{self, Kind};
+use crate::elevation;
 use crate::history::{History, Sample};
 use crate::plot::{plot, temp_colour, Series};
 use crate::settings::Settings;
@@ -75,20 +77,12 @@ pub fn run() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn open_bus() -> Box<dyn EcBus> {
-    match msi_hw::wmi::WmiAcpi::connect() {
-        Ok(bus) => Box::new(bus),
-        Err(e) => {
-            eprintln!("opencenter: {e}");
-            Box::new(msi_hw::Unavailable::new(
-                "MSI_ACPI not reachable (is the MSI ACPI WMI provider installed?)",
-            ))
-        }
-    }
-}
-
 struct App {
     hw: Hardware<Box<dyn EcBus>>,
+    kind: Kind,
+    attempts: Vec<String>,
+    open_error: Option<String>,
+    elevation: elevation::ElevationState,
     settings: Settings,
     tab: Tab,
 
@@ -116,6 +110,8 @@ struct App {
     curve: [u8; regs::limits::FAN_CURVE_POINTS],
 
     model: capability::Model,
+    /// Fan slots that actually answered a tachometer read this session.
+    measured_fans: Option<u8>,
     autostart: Option<bool>,
     confirm_gpu: bool,
     show_probe: bool,
@@ -138,9 +134,14 @@ impl App {
             .unwrap_or_default();
         let model = capability::detect(&table, &[]);
 
+        let open = backend::open();
         let fan_index = settings.last_fan_index.clamp(1, 3);
         let mut app = App {
-            hw: Hardware::new(open_bus(), Mode::DryRun),
+            hw: open.hardware,
+            kind: open.kind,
+            attempts: open.attempts,
+            open_error: open.error,
+            elevation: elevation::elevation_state(),
             tab: Tab::Monitor,
             allow_writes: false,
             status: None,
@@ -162,6 +163,7 @@ impl App {
             fan_index,
             curve: [30, 40, 50, 60, 80, 95],
             model,
+            measured_fans: None,
             autostart: None,
             confirm_gpu: false,
             show_probe: false,
@@ -173,36 +175,51 @@ impl App {
         app
     }
 
-    fn fan_count(&self) -> u8 {
+    /// Fan count for *display*.
+    ///
+    /// Measured first (what the tachometers answered), then an explicit user override,
+    /// then the model table. It never invents a number: `None` means "not known yet",
+    /// which the UI renders as such rather than claiming a fan count.
+    fn fan_count(&self) -> Option<u8> {
+        if let Some(n) = self.measured_fans.filter(|n| *n > 0) {
+            return Some(n);
+        }
         self.settings
             .fan_count_override
             .or(self.model.fan_count)
-            .unwrap_or(2)
-            .clamp(1, 4)
+            .map(|n| n.clamp(1, 4))
     }
 
     fn read_autostart(&self) -> Option<bool> {
-        let cfg = msi_hw::autostart::AutostartConfig::for_current_exe();
-        msi_hw::autostart::is_enabled(&cfg).ok()
+        Some(crate::task::is_enabled())
     }
 
     fn set_autostart(&mut self, want: bool) {
-        let cfg = msi_hw::autostart::AutostartConfig::for_current_exe();
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!("cannot locate this executable: {e}"));
+                return;
+            }
+        };
         let r = if want {
-            msi_hw::autostart::enable(&cfg)
+            crate::task::enable(&exe)
         } else {
-            msi_hw::autostart::disable(&cfg)
+            crate::task::disable()
         };
         match r {
             Ok(()) => {
                 self.autostart = Some(want);
                 self.notify(if want {
-                    "OpenCenter will start with Windows (this user)"
+                    "OpenCenter will start with Windows, elevated, minimised to the tray"
                 } else {
                     "OpenCenter will no longer start with Windows"
                 });
             }
-            Err(e) => self.error = Some(format!("autostart: {e}")),
+            Err(e) => {
+                self.error = Some(format!("scheduled task: {e}"));
+                self.autostart = Some(crate::task::is_enabled());
+            }
         }
     }
 
@@ -228,9 +245,16 @@ impl App {
     }
 
     fn refresh(&mut self, now: f64) {
-        let fan_count = self.fan_count();
-        match self.hw.snapshot_for(fan_count) {
+        let hint = self
+            .settings
+            .fan_count_override
+            .or(self.model.fan_count)
+            .unwrap_or(4);
+        match self.hw.snapshot_for(hint) {
             Ok(s) => {
+                if s.fan_presence.count > 0 {
+                    self.measured_fans = Some(s.fan_presence.count);
+                }
                 self.pl1 = s.power.pl1 as u16;
                 self.pl2 = s.power.pl2 as u16;
                 self.boost = s.power.dynamic_boost_watts();
@@ -290,6 +314,50 @@ impl App {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+    }
+
+    /// Build the diagnostic report: what transports were tried, the exact errors, and
+    /// the live `root\WMI` inventory. This is what makes a failure actionable instead
+    /// of a dead end.
+    fn show_diagnostics(&mut self) {
+        let mut text = String::new();
+        text.push_str(&format!("OpenCenter {}\n", env!("CARGO_PKG_VERSION")));
+        text.push_str(&format!("transport : {}\n", self.kind.label()));
+        text.push_str(&format!(
+            "elevated  : {}{}\n",
+            self.elevation.elevated,
+            if self.elevation.elevated { "" } else { " (ACPI WMI calls will fail)" }
+        ));
+        text.push_str(&format!("model     : {}\n", self.model.product_name));
+        text.push_str(&format!(
+            "fans      : {}\n\n",
+            match self.fan_count() {
+                Some(n) => format!("{n} (measured)"),
+                None => "unknown".to_string(),
+            }
+        ));
+
+        text.push_str("connection attempts\n-------------------\n");
+        for a in &self.attempts {
+            text.push_str(&format!("- {a}\n"));
+        }
+        if let Some(e) = &self.open_error {
+            text.push_str(&format!("\nresult: {e}\n"));
+        }
+
+        if let Some(st) = &self.status {
+            if !st.warnings.is_empty() {
+                text.push_str("\nunavailable features\n-------------------\n");
+                for w in &st.warnings {
+                    text.push_str(&format!("- {w}\n"));
+                }
+            }
+        }
+
+        text.push_str("\n");
+        text.push_str(&msi_hw::diag::render_text(&msi_hw::diag::inventory()));
+        self.probe_text = text;
+        self.show_probe = true;
     }
 
     fn save_settings(&mut self, ctx: &egui::Context) {
@@ -416,15 +484,57 @@ impl eframe::App for App {
             ui.add_space(2.0);
         });
 
+        if !self.elevation.elevated || self.open_error.is_some() {
+            egui::TopBottomPanel::top("banner").show(ctx, |ui| {
+                ui.add_space(4.0);
+                if !self.elevation.elevated {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("⚠ not running as administrator").color(
+                                Color32::from_rgb(230, 180, 80),
+                            ),
+                        );
+                        ui.label(self.elevation.note);
+                        if ui.button("Restart as administrator").clicked() {
+                            match elevation::relaunch_elevated() {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => self.error = Some(format!("elevation: {e}")),
+                            }
+                        }
+                    });
+                }
+                if let Some(err) = self.open_error.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("⚠ no hardware transport").color(
+                                Color32::from_rgb(230, 90, 80),
+                            ),
+                        );
+                        ui.label(err);
+                        if ui.button("Show diagnostics").clicked() {
+                            self.show_diagnostics();
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            });
+        }
+
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.small(format!("{}", self.hw.abi()));
+                ui.small(self.kind.label());
                 ui.separator();
-                ui.small(if self.model.product_name.is_empty() {
+                let model = if self.model.product_name.is_empty() {
                     "model: unknown".to_string()
                 } else {
-                    format!("{} · {} fans", self.model.product_name, self.fan_count())
-                });
+                    self.model.product_name.clone()
+                };
+                let fans = match self.fan_count() {
+                    Some(1) => "1 fan detected".to_string(),
+                    Some(n) => format!("{n} fans detected"),
+                    None => "fan count: measuring…".to_string(),
+                };
+                ui.small(format!("{model} · {fans}"));
                 ui.separator();
                 let (text, colour) = if let Some(e) = &self.error {
                     (format!("error: {e}"), Color32::from_rgb(230, 90, 80))
@@ -494,7 +604,7 @@ impl eframe::App for App {
 
         if self.show_probe {
             let mut open = true;
-            egui::Window::new("Raw ACPI blocks (read-only)")
+            egui::Window::new("Diagnostics (read-only)")
                 .open(&mut open)
                 .default_size([560.0, 420.0])
                 .show(ctx, |ui| {
@@ -592,6 +702,22 @@ impl App {
                     ui.visuals().text_color(),
                 );
             });
+
+            if let Some(st) = &self.status {
+                if !st.warnings.is_empty() {
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(format!(
+                        "{} feature(s) unavailable on this transport",
+                        st.warnings.len()
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for w in &st.warnings {
+                            ui.small(RichText::new(w).color(Color32::from_rgb(200, 170, 90)));
+                        }
+                    });
+                }
+            }
 
             ui.add_space(8.0);
             let t_max = self.history.latest().map(|s| s.t as f32).unwrap_or(1.0);
@@ -785,20 +911,28 @@ impl App {
                 let names = ["CPU", "GPU", "fan 3", "fan 4"];
                 if let Some(s) = &self.status {
                     for (i, v) in s.fan_rpm.iter().enumerate() {
+                        let present = s.fan_presence.slots[i];
+                        if !present {
+                            continue; // a slot with no device is not a fan
+                        }
                         kv(
                             ui,
                             names.get(i).copied().unwrap_or("fan"),
                             match v {
                                 Some(r) => format!("{r} RPM"),
-                                None => "no signal".to_string(),
+                                None => "stopped".to_string(),
                             },
                         );
                     }
+                    ui.small(format!(
+                        "tachometer block 0: {:02X?} → {} slot(s) answered",
+                        s.fan_presence.raw, s.fan_presence.count
+                    ));
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("fans in this chassis");
-                    let mut count = self.fan_count();
+                    ui.label("fan count override");
+                    let mut count = self.fan_count().unwrap_or(1);
                     egui::ComboBox::from_id_source("fancount")
                         .selected_text(format!("{count}"))
                         .show_ui(ui, |ui| {
@@ -815,7 +949,11 @@ impl App {
                     }
                 });
                 ui.small(format!(
-                    "detected from Fan.txt: {}",
+                    "measured now: {} · Fan.txt: {}",
+                    match self.measured_fans {
+                        Some(n) => format!("{n}"),
+                        None => "not yet".into(),
+                    },
                     self.model
                         .fan_count
                         .map(|n| n.to_string())
@@ -1056,28 +1194,23 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Startup", |ui| {
                 let mut on = self.autostart.unwrap_or(false);
-                let resp = ui.checkbox(
-                    &mut on,
-                    "Start OpenCenter when Windows starts (this user)",
-                );
+                let resp = ui.checkbox(&mut on, "Start OpenCenter when Windows starts");
                 if resp.changed() {
                     self.set_autostart(on);
                 }
-                if self.autostart.is_none() {
-                    ui.small("registry unavailable — run once as a normal user");
-                }
+                ui.small(
+                    "Registered as a logon task with highest privileges, so it starts \
+                     elevated without a UAC prompt.",
+                );
                 if ui
                     .checkbox(&mut self.settings.start_minimized, "Start minimised to the tray")
                     .changed()
                 {
                     let _ = self.settings.save();
                 }
-                ui.small(format!(
-                    "command: {}",
-                    msi_hw::autostart::command_line(
-                        &msi_hw::autostart::AutostartConfig::for_current_exe()
-                    )
-                ));
+                if let Ok(exe) = std::env::current_exe() {
+                    ui.small(format!("runs: {}", crate::task::task_command(&exe)));
+                }
             });
 
             section(ui, "Sampling", |ui| {
@@ -1103,7 +1236,10 @@ impl App {
                 kv(
                     ui,
                     "fan count",
-                    self.fan_count().to_string(),
+                    match self.fan_count() {
+                        Some(n) => format!("{n} (measured)"),
+                        None => "unknown".to_string(),
+                    },
                 );
                 kv(
                     ui,
@@ -1114,6 +1250,9 @@ impl App {
 
             section(ui, "Diagnostics", |ui| {
                 ui.horizontal(|ui| {
+                    if ui.button("Show diagnostics").clicked() {
+                        self.show_diagnostics();
+                    }
                     if ui.button("Dump raw ACPI blocks").clicked() {
                         let lines = self.hw.probe();
                         let mut text = String::new();
@@ -1143,7 +1282,16 @@ impl App {
 
             section(ui, "About", |ui| {
                 kv(ui, "version", env!("CARGO_PKG_VERSION"));
-                kv(ui, "transport", self.hw.describe());
+                kv(ui, "transport", self.kind.label());
+                kv(
+                    ui,
+                    "elevation",
+                    if self.elevation.elevated {
+                        "administrator".to_string()
+                    } else {
+                        format!("standard user — {}", self.elevation.note)
+                    },
+                );
                 kv(
                     ui,
                     "settings file",

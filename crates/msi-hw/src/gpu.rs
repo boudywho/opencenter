@@ -69,9 +69,10 @@ pub fn encode_discrete_request(current: u8) -> u8 {
 /// Returns the byte written. The caller must treat this as "a restart is required";
 /// this function performs exactly one byte write and nothing else.
 pub fn request_discrete<B: EcBus>(bus: &mut B) -> Result<u8> {
-    if bus.abi() == crate::error::Abi::Legacy {
-        return Err(Error::LegacyAbiRequired);
-    }
+    // No blanket ABI refusal: `Abi::Legacy` is the property transport (`v1::V1Bus`),
+    // which routes 0xD1 to `MSI_System` instance 4. Transports that cannot serve an
+    // offset answer `Error::Unsupported` from `read_ec`/`write_ec` instead of guessing,
+    // so the check belongs there, not here.
     let current = bus.read_ec(ec::SETTINGS_BLOCK_2)?;
     let value = encode_discrete_request(current);
     bus.write_ec(ec::SETTINGS_BLOCK_2, value)?;

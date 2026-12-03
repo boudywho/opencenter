@@ -494,28 +494,31 @@ fn print_status(hw: &mut Hw, s: &telemetry::Snapshot) {
         fmt_temp(s.temps.cpu_c),
         fmt_temp(s.temps.gpu_c)
     );
-    let rpm: Vec<String> = s
-        .fan_rpm
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            format!(
-                "{} {}",
-                if i == 0 {
-                    "CPU"
-                } else if i == 1 {
-                    "GPU"
-                } else {
-                    "chassis"
-                },
-                match v {
-                    Some(r) => format!("{r} RPM"),
-                    None => "no signal".to_string(),
-                }
-            )
-        })
-        .collect();
-    println!("fan speeds       : {}", rpm.join(", "));
+    // Only slots that actually answered are listed; a chassis is never credited
+    // with a fan the tachometers did not report.
+    let mut rpm: Vec<String> = Vec::new();
+    for i in s.fan_presence.indices() {
+        let name = match i {
+            0 => "CPU",
+            1 => "GPU",
+            _ => "chassis",
+        };
+        rpm.push(match s.fan_rpm.get(i).copied().flatten() {
+            Some(r) => format!("{name} {r} RPM"),
+            None => format!("{name} (stopped or no signal)"),
+        });
+    }
+    if rpm.is_empty() {
+        rpm.push(format!(
+            "none answered (raw {:02X?})",
+            s.fan_presence.raw
+        ));
+    }
+    println!(
+        "fan speeds       : {}   [{} fan slot(s) detected]",
+        rpm.join(", "),
+        s.fan_presence.count
+    );
     println!(
         "cooler boost     : {}   custom fan curve: {}",
         s.cooler_boost.enabled, s.custom_curve

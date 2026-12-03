@@ -2,6 +2,49 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.1.0 — 2026-12-03
+
+Compatibility and packaging pass: the app now works on firmware that never had
+`MSI_ACPI`, starts without a console window, and starts elevated at logon.
+
+### Fixed
+
+* **"MSI_ACPI not reachable" on machines without the modern interface.** MSI ships two
+  ACPI surfaces; the app now probes both and falls back the way the vendor does
+  (`SELECT * FROM MSI_AP`), so a legacy-interface laptop gets temperatures, fan RPM,
+  fan curves and profiles instead of an error.
+* **Instance path was hardcoded** to `ACPI\PNP0C14\0_0`. It is now discovered with
+  `SELECT * FROM MSI_ACPI` and the first row's `__PATH`, with the literal path only as a
+  reported fallback.
+* **Wrong fan count.** The status bar claimed the model table's number (or 2). It is now
+  *measured* from the tachometer block: a slot counts only if its counter is neither
+  `0x0000` nor `0xFFFF`. One-fan laptops say “1 fan detected”.
+* **Console window on launch.** The window binary is now a Windows GUI-subsystem
+  program; the CLI moved to `opencenter-cli.exe`.
+* **Elevation.** The window embeds a manifest with `requireAdministrator`; without it
+  ACPI WMI method calls fail with `E_ACCESSDENIED`, which previously surfaced as the
+  generic "not reachable" message.
+* Per-feature read failures no longer abort the snapshot: unavailable values are listed
+  by name under "N feature(s) unavailable" instead of silently reading zero.
+
+### Added
+
+* **Legacy transport** (`msi-hw/src/v1.rs`, `v1_map.rs`): `MSI_System/AP/CPU/VGA/Device`
+  property access behind the same `EcBus` trait, with a 40-row evidence table
+  (`docs/re/v1-interface.md`) and `Error::Unsupported` for every offset the evidence
+  does not cover.
+* **Diagnostics panel**: chosen transport, elevation state, exact HRESULT per failed
+  step with the remedy, and a live inventory of `MSI_*` classes and instance counts.
+* **Scheduled-task autostart** (`RunLevel=Highest`) instead of a `Run` key entry, so
+  logon does not raise a UAC prompt. Installer and Settings use the same task.
+* `careful` error vocabulary: `handshake failed (0x80070005 access denied) — ACPI WMI
+  method calls need administrator`, etc.
+
+### Changed
+
+* Version 1.1.0; installer ships `opencenter.exe` (window) plus `opencenter-cli.exe`
+  (console, optional tooling).
+
 ## 1.0.0 — 2026-12-03
 
 First public release.

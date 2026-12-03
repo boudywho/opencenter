@@ -22,7 +22,7 @@ use crate::transport::EcBus;
 pub const PL1_INTERMEDIATE: u8 = 55;
 
 /// Snapshot of the three power knobs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PowerState {
     pub pl1: u8,
     pub pl2: u8,
