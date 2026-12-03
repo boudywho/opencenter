@@ -27,6 +27,7 @@ pub mod capability;
 pub mod diag;
 pub mod error;
 pub mod fan;
+pub mod fan_check;
 pub mod gate;
 pub mod gpu;
 pub mod keyboard;
@@ -36,6 +37,7 @@ pub mod prereq;
 pub mod profile;
 pub mod regs;
 pub mod scenario;
+pub mod taillight;
 pub mod schema;
 pub mod telemetry;
 pub mod wire;
@@ -180,9 +182,17 @@ impl<B: EcBus + 'static> Hardware<B> {
     }
 
     pub fn set_profile(&mut self, p: profile::Profile) -> Result<WriteReport> {
-        let (value, actions, suppressed) = self.gated(|g| profile::write(g, p))?;
+        profile::require_capability(profile::read(&mut self.bus)?)?;
+        self.write_profile(p)
+    }
+
+    fn write_profile(&mut self, p: profile::Profile) -> Result<WriteReport> {
+        let value = p.to_ec();
+        let (_, actions, suppressed) = self.gated(|g| g.write_ec(regs::ec::SHIFT_MODE, value))?;
         let verified = if self.mode.is_apply() {
-            let actual = profile::read(&mut self.bus)?;
+            let actual = profile::read(&mut self.bus).map_err(|error| {
+                Error::Other(format!("Shift write was sent, but read-back failed: {error}"))
+            })?;
             Some(actual.profile == Some(p) && actual.capable && actual.active)
         } else {
             None
@@ -232,9 +242,18 @@ impl<B: EcBus + 'static> Hardware<B> {
     }
 
     pub fn set_cooler_boost(&mut self, on: bool) -> Result<WriteReport> {
-        let (value, actions, suppressed) = self.gated(|g| fan::set_cooler_boost(g, on))?;
+        let current = fan::read_cooler_boost(&mut self.bus)?.raw;
+        self.write_cooler_boost(current, on)
+    }
+
+    fn write_cooler_boost(&mut self, current: u8, on: bool) -> Result<WriteReport> {
+        let value = fan::cooler_boost_byte(current, on);
+        let (_, actions, suppressed) = self.gated(|g| g.write_ec(regs::ec::COOLER_BOOST, value))?;
         let verified = if self.mode.is_apply() {
-            Some(fan::read_cooler_boost(&mut self.bus)?.enabled == on)
+            let actual = fan::read_cooler_boost(&mut self.bus).map_err(|error| {
+                Error::Other(format!("Cooler Boost write was sent, but read-back failed: {error}"))
+            })?;
+            Some(actual.enabled == on)
         } else {
             None
         };
@@ -312,25 +331,21 @@ impl<B: EcBus + 'static> Hardware<B> {
         baseline: &scenario::SavedFanBaseline,
         fan_count: u8,
     ) -> Result<WriteReport> {
-        if self.abi() < Abi::V2 || !(1..=2).contains(&fan_count) {
-            return Err(Error::Unsupported("MSI baseline restore requires modern WMI and a known one- or two-fan model"));
-        }
-        let version = telemetry::read_ec_string(&mut self.bus)?;
-        if version != baseline.ec_version {
-            return Err(Error::Unsupported("the saved MSI fan baseline does not match the live EC revision"));
-        }
-        let channels = &baseline.curves[..usize::from(fan_count)];
+        let blocks = self.prepare_msi_fan_baseline(baseline, fan_count)?;
+        let boost = fan::read_cooler_boost(&mut self.bus)?.raw & !0x80;
+        self.bus.read_block(regs::Method::GetAp, 1, 3)?;
+        self.write_msi_fan_baseline(baseline, blocks, boost)
+    }
+
+    fn write_msi_fan_baseline(
+        &mut self,
+        baseline: &scenario::SavedFanBaseline,
+        blocks: Vec<(u8, [u8; 8])>,
+        boost: u8,
+    ) -> Result<WriteReport> {
+        let fan_count = blocks.len();
+        let channels = &baseline.curves[..fan_count];
         let (_, actions, _) = self.gated(|bus| {
-            let mut blocks = Vec::with_capacity(channels.len());
-            for (slot, points) in channels.iter().enumerate() {
-                if points.iter().all(|&duty| duty == 0) {
-                    return Err(Error::Unsupported("the saved MSI fan baseline has an all-zero curve for a fitted fan"));
-                }
-                let current = fan::read_fan(bus, slot as u8 + 1)?;
-                blocks.push((current.index, current.with_points(points)));
-            }
-            let boost = fan::read_cooler_boost(bus)?.raw & !0x80;
-            bus.read_block(regs::Method::GetAp, 1, 3)?;
             // MSI's Auto restores the captured duties and then clears custom mode.
             // Keep the live mode intact during the block writes.
             bus.write_ec(regs::ec::COOLER_BOOST, boost)?;
@@ -358,6 +373,26 @@ impl<B: EcBus + 'static> Hardware<B> {
                 format!("would restore the MSI baseline and select Auto for {fan_count} fan(s)")
             },
         })
+    }
+
+    fn prepare_msi_fan_baseline(
+        &mut self,
+        baseline: &scenario::SavedFanBaseline,
+        fan_count: u8,
+    ) -> Result<Vec<(u8, [u8; 8])>> {
+        if self.abi() < Abi::V2 || !(1..=2).contains(&fan_count) {
+            return Err(Error::Unsupported("MSI baseline restore requires modern WMI and a known one- or two-fan model"));
+        }
+        if telemetry::read_ec_string(&mut self.bus)? != baseline.ec_version {
+            return Err(Error::Unsupported("the saved MSI fan baseline does not match the live EC revision"));
+        }
+        baseline.curves[..usize::from(fan_count)].iter().enumerate().map(|(slot, points)| {
+            if points.iter().all(|&duty| duty == 0) {
+                return Err(Error::Unsupported("the saved MSI fan baseline has an all-zero curve for a fitted fan"));
+            }
+            let current = fan::read_fan(&mut self.bus, slot as u8 + 1)?;
+            Ok((current.index, current.with_points(points)))
+        }).collect()
     }
 
     pub fn set_charge_limit(&mut self, percent: u8, enabled: bool) -> Result<WriteReport> {
@@ -430,6 +465,30 @@ impl<B: EcBus + 'static> Hardware<B> {
     /// State of MSI's firmware camera switch; `None` when the firmware does not offer it.
     pub fn webcam_state(&mut self) -> Result<Option<bool>> {
         Ok(read_webcam_byte(&mut self.bus)?.map(|value| value & 2 != 0))
+    }
+
+    pub fn taillight_state(&mut self) -> Result<Option<bool>> {
+        let (_, board) = capability::read_firmware_identity();
+        taillight::read(&mut self.bus, &board, &capability::read_product_name())
+    }
+
+    pub fn set_taillight(&mut self, enabled: bool) -> Result<WriteReport> {
+        let (_, board) = capability::read_firmware_identity();
+        self.set_taillight_for(&board, &capability::read_product_name(), enabled)
+    }
+
+    fn set_taillight_for(&mut self, board: &str, product: &str, enabled: bool) -> Result<WriteReport> {
+        let (_, actions, _) = self.gated(|bus| taillight::write(bus, board, product, enabled))?;
+        let applying = self.mode.is_apply();
+        let verified = applying.then(|| {
+            taillight::read(&mut self.bus, board, product).map(|state| state == Some(enabled))
+        }).transpose().map_err(|error| Error::Other(format!("Taillight write was sent, but read-back failed: {error}")))?;
+        Ok(WriteReport {
+            applied: applying,
+            actions,
+            verified,
+            detail: format!("MSI taillight {}", state(enabled)),
+        })
     }
 
     pub fn set_webcam(&mut self, enabled: bool) -> Result<WriteReport> {
@@ -532,5 +591,25 @@ fn state(on: bool) -> &'static str {
         "enabled"
     } else {
         "disabled"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taillight_write_respects_dry_run_and_verifies_the_device_mirror() {
+        let mut bus = transport::MockBus::new(Abi::V3);
+        bus.blocks.insert((regs::Method::GetDevice as u8, 1), vec![0, 0, 0xA8, 0, 0, 0]);
+        let mut hardware = Hardware::new(bus, Mode::DryRun);
+        let preview = hardware.set_taillight_for("MS-15F3", "Test gaming SKU", true).unwrap();
+        assert_eq!(preview.verified, None);
+        assert!(hardware.bus_mut().ec_writes().is_empty());
+
+        hardware.set_mode(Mode::Apply);
+        let report = hardware.set_taillight_for("MS-15F3", "Test gaming SKU", true).unwrap();
+        assert_eq!(report.verified, Some(true));
+        assert_eq!(hardware.bus_mut().ec_writes(), [(regs::ec::DEVICE_BACKLIGHT, 0xB8)]);
     }
 }

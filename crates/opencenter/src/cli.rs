@@ -49,7 +49,7 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             model(hw, &argv);
             return Ok(ExitCode::SUCCESS);
         }
-        "scenario" => return scenario_cmd(&argv, demo),
+        "scenario" => return scenario_cmd(&argv, demo, mode),
         "fan" if demo && argv.first().is_some_and(|arg| arg == "restore-msi-baseline") => {
             return Err("fan restore-msi-baseline reads the local MSI installation and does not support --demo".into());
         }
@@ -66,6 +66,7 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             return battery_readings_cmd();
         }
         "msi-schema" if demo => return Err("msi-schema does not support --demo".into()),
+        "taillight" if demo => return Err("taillight uses the laptop's board identity and does not support --demo".into()),
         "msi-schema" => {
             let result = match argv.as_slice() {
                 [] => msi_hw::schema::status(),
@@ -77,7 +78,7 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             println!("{}", result.map_err(|error| error.to_string())?);
             return Ok(ExitCode::SUCCESS);
         }
-        "status" | "st" | "probe" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" | "webcam" => {}
+        "status" | "st" | "probe" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" | "webcam" | "taillight" => {}
         other => return Err(format!("unknown command '{other}' (try `opencenter-cli help`)")),
     }
     let mut hw = open_hardware(demo, mode)?;
@@ -135,15 +136,33 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
         "battery" => battery_cmd(&mut hw, &argv),
         "keyboard" => keyboard_cmd(&mut hw, &argv),
         "webcam" => webcam_cmd(&mut hw, &argv),
+        "taillight" => taillight_cmd(&mut hw, &argv),
         _ => unreachable!("hardware command already validated"),
     }
 }
 
-fn scenario_cmd(argv: &[String], demo: bool) -> Result<ExitCode, String> {
-    if demo || !argv.is_empty() {
-        return Err("scenario reads the local MSI Center registry and takes no arguments or --demo".into());
+fn scenario_cmd(argv: &[String], demo: bool, mode: Mode) -> Result<ExitCode, String> {
+    use msi_hw::scenario::{self, Preset, ScenarioPlan};
+
+    if demo {
+        return Err("scenario uses the local MSI Center registry and does not support --demo".into());
     }
-    let rows = msi_hw::scenario::installed().map_err(|error| error.to_string())?;
+    if let [name] = argv {
+        let preset = Preset::parse(name)
+            .ok_or("scenario [extreme-performance|balanced] [--apply]")?;
+        let plan = ScenarioPlan::installed(preset).map_err(|error| error.to_string())?;
+        let mut hw = open_scenario_hardware(mode)?;
+        let report = plan.execute(&mut hw).map_err(|error| error.to_string())?;
+        print_report(&report)?;
+        if report.applied {
+            println!("MSI Center retains its saved selection and resume settings.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !argv.is_empty() {
+        return Err("scenario [extreme-performance|balanced] [--apply]".into());
+    }
+    let rows = scenario::installed().map_err(|error| error.to_string())?;
     if rows.is_empty() {
         println!("No saved MSI Center 2.0 User Scenario settings found");
     }
@@ -166,6 +185,20 @@ fn scenario_cmd(argv: &[String], demo: bool) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn open_scenario_hardware(mode: Mode) -> Result<Hw, String> {
+    #[cfg(windows)]
+    {
+        let mut opened = crate::backend::open_without_repair();
+        if !opened.kind.is_hardware() {
+            return Err(opened.attempts.join("\n"));
+        }
+        opened.hardware.set_mode(mode);
+        Ok(opened.hardware)
+    }
+    #[cfg(not(windows))]
+    open_hardware(false, mode)
 }
 
 fn windows_power_cmd(argv: &[String], mode: Mode) -> Result<ExitCode, String> {
@@ -333,7 +366,29 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        _ => Err("fan <cooler-boost|curve|auto|restore-msi-baseline|show>".into()),
+        Some("check") if argv.len() == 1 => {
+            match msi_hw::fan_check::read(hw.bus_mut()).map_err(|error| error.to_string())? {
+                Some(check) => {
+                    println!("MSI fan check (EC 0x5B = 0x{:02X}): {}", check.raw, if check.running {
+                        "running"
+                    } else if check.start_requested {
+                        "start requested; no fresh result confirmed"
+                    } else {
+                        "current firmware result"
+                    });
+                    if !check.running && !check.start_requested {
+                        for (label, status) in [("CPU", check.cpu), ("GPU", check.gpu)] {
+                            if let Some(status) = status {
+                                println!("  {label} fan: {}", status.label());
+                            }
+                        }
+                    }
+                }
+                None => println!("MSI fan check is not advertised by this firmware"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err("fan <cooler-boost|curve|auto|restore-msi-baseline|show|check>".into()),
     }
 }
 
@@ -601,6 +656,21 @@ fn format_reading(value: Option<u32>, unit: &str) -> String {
     value.map_or_else(|| "unavailable".into(), |value| format!("{value} {unit}"))
 }
 
+fn taillight_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
+    match argv {
+        [] => match hw.taillight_state().map_err(|error| error.to_string())? {
+            Some(enabled) => println!("MSI taillight: {}", if enabled { "on" } else { "off" }),
+            None => println!("MSI taillight unavailable on this model"),
+        },
+        [selected] if matches!(selected.as_str(), "on" | "off") => {
+            let report = hw.set_taillight(selected == "on").map_err(|error| error.to_string())?;
+            print_report(&report)?;
+        }
+        _ => return Err("taillight [on|off] [--apply]".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn webcam_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
     match argv {
         [] => match hw.webcam_state().map_err(|error| error.to_string())? {
@@ -816,11 +886,13 @@ commands:
   model [--fan-table FILE] [--whisper-list FILE]  model and interface diagnostics
   profile <name>               comfort|green|eco|user|sport|powersurge|manual
   scenario                     inspect saved MSI Center 2.0 User Scenario settings
+  scenario extreme-performance|balanced [--apply]   use saved settings (GF63 Thin 11UCX)
   fan cooler-boost <on|off>    EC 0x98 bit 7
   fan curve <idx> p1..p6       fan curve, idx 1 = CPU, 2 = GPU
   fan auto                     restore the EC's own curve (EC 0xD4 bit 7)
   fan restore-msi-baseline     restore MSI Center's captured default duties, then Auto
   fan show                     read fan blocks
+  fan check                    read the MSI fan dust-check state
   power --pl1 N --pl2 N        power limits (safe ordering, needs both)
         [--pl-max N] [--dynamic-boost N] [--thermal N]
   windows-power              read Windows 11 power modes without MSI WMI
@@ -834,6 +906,7 @@ commands:
   battery readings             Windows battery rates, capacity and runtime
   keyboard [--level N] [--off]
   webcam [on|off]              MSI firmware camera switch on supported models
+  taillight [on|off]           MSI chassis taillight on supported boards
 
 safety:
   * ACPI WMI only - no kernel driver, no port I/O, no pipe, no service

@@ -50,7 +50,7 @@ impl Tab {
             Tab::Cooling => "Cooling",
             Tab::Power => "User Scenario",
             Tab::Battery => "Battery",
-            Tab::Input => "Keyboard & Webcam",
+            Tab::Input => "General Settings",
             Tab::Gpu => "GPU",
             Tab::Settings => "Settings",
         }
@@ -108,6 +108,7 @@ struct App {
     started: f64,
     last_sample: f64,
     cpu_prev: Option<cpu::SysTimes>,
+    fan_check: msi_hw::Result<Option<msi_hw::fan_check::FanCheck>>,
 
     // editable mirrors of the live values
     pl1: u16,
@@ -121,6 +122,7 @@ struct App {
     kbd_level: u8,
     kbd_on: bool,
     webcam: msi_hw::Result<Option<bool>>,
+    taillight: msi_hw::Result<Option<bool>>,
     fan_index: u8,
     curve: [u8; regs::limits::FAN_CURVE_POINTS],
 
@@ -185,6 +187,7 @@ impl App {
             started: 0.0,
             last_sample: -10.0,
             cpu_prev: None,
+            fan_check: Ok(None),
             pl1: 45,
             pl2: 60,
             boost: 25,
@@ -196,6 +199,7 @@ impl App {
             kbd_level: 100,
             kbd_on: true,
             webcam: Ok(None),
+            taillight: Ok(None),
             fan_index,
             curve: [30, 40, 50, 60, 80, 95],
             model,
@@ -288,8 +292,12 @@ impl App {
     }
 
     fn refresh(&mut self, now: f64) {
+        if self.tab == Tab::Cooling {
+            self.fan_check = msi_hw::fan_check::read(self.hw.bus_mut());
+        }
         if self.tab == Tab::Input {
             self.webcam = self.hw.webcam_state();
+            self.taillight = self.hw.taillight_state();
         }
         // Windows provides CPU load even when the laptop has no MSI WMI interface.
         let load = cpu::sample().and_then(|current| {
@@ -683,6 +691,10 @@ impl eframe::App for App {
                 if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
                     if !selected && tab == Tab::Input {
                         self.webcam = self.hw.webcam_state();
+                        self.taillight = self.hw.taillight_state();
+                    }
+                    if !selected && tab == Tab::Cooling {
+                        self.fan_check = msi_hw::fan_check::read(self.hw.bus_mut());
                     }
                     self.tab = tab;
                 }
@@ -1094,6 +1106,24 @@ impl App {
                 }
             });
 
+            match &self.fan_check {
+                Ok(Some(check)) => section(ui, "MSI fan dust check", |ui| {
+                    if check.running {
+                        ui.label("Check running…");
+                    } else if check.start_requested {
+                        ui.label("Start requested; no fresh result confirmed.");
+                    } else {
+                        ui.label("Current firmware result");
+                        for (name, status) in [("CPU fan", check.cpu), ("GPU fan", check.gpu)] {
+                            if let Some(status) = status {
+                                kv(ui, name, status.label());
+                            }
+                        }
+                    }
+                }),
+                Err(error) => { ui.small(format!("MSI fan check unavailable: {error}")); }
+                Ok(None) => {}
+            }
             section(ui, "Fan inventory", |ui| {
                 let names = ["CPU", "GPU", "fan 3", "fan 4"];
                 if let Some(s) = &self.status {
@@ -1163,6 +1193,30 @@ impl App {
                 });
                 self.windows_power(ui);
                 return;
+            }
+            use msi_hw::scenario::{Preset, ScenarioPlan};
+            if Preset::supported_model(&self.model.product_name) && self.hw.abi() >= msi_hw::Abi::V2 {
+                section(ui, "MSI Center scenarios", |ui| {
+                    ui.label("Apply values saved by MSI Center 2.0. MSI Center retains its own saved selection and resume settings.");
+                    for preset in [Preset::ExtremePerformance, Preset::Balanced] {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(preset.label());
+                            let preview = ui.button("Preview").clicked();
+                            let apply = ui.add_enabled(self.allow_writes, egui::Button::new("Apply saved settings")).clicked();
+                            if preview || apply {
+                                let previous_mode = self.hw.mode();
+                                self.hw.set_mode(if apply { Mode::Apply } else { Mode::DryRun });
+                                let result = ScenarioPlan::installed(preset).and_then(|plan| plan.execute(&mut self.hw));
+                                self.hw.set_mode(previous_mode);
+                                if apply {
+                                    self.refresh(self.frame_time - self.started);
+                                    self.last_sample = self.frame_time;
+                                }
+                                self.report(result);
+                            }
+                        });
+                    }
+                });
             }
             let current = self.status.as_ref().and_then(|s| s.shift.profile);
             section(ui, "MSI firmware profile", |ui| {
@@ -1419,6 +1473,19 @@ impl App {
                 });
             } else if let Err(error) = &self.webcam {
                 ui.small(format!("Webcam status unavailable: {error}"));
+            }
+            if let Ok(Some(enabled)) = self.taillight {
+                section(ui, "Chassis taillight", |ui| {
+                    kv(ui, "Taillight", if enabled { "On" } else { "Off" });
+                    let label = if enabled { "Turn taillight off" } else { "Turn taillight on" };
+                    if ui.button(label).clicked() {
+                        let report = self.hw.set_taillight(!enabled);
+                        self.report(report);
+                        self.taillight = self.hw.taillight_state();
+                    }
+                });
+            } else if let Err(error) = &self.taillight {
+                ui.small(format!("Taillight status unavailable: {error}"));
             }
             section(ui, "Keyboard backlight", |ui| {
                 if !self.has_reading("keyboard backlight") {

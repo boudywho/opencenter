@@ -69,9 +69,13 @@ pub fn read_cooler_boost<B: EcBus>(bus: &mut B) -> Result<CoolerBoost> {
 /// Read-modify-write `EC 0x98` bit 7, preserving bits 6:0 exactly.
 pub fn set_cooler_boost<B: EcBus>(bus: &mut B, on: bool) -> Result<u8> {
     let current = read_cooler_boost(bus)?.raw;
-    let value = if on { current | 0x80 } else { current & 0x7F };
+    let value = cooler_boost_byte(current, on);
     bus.write_ec(ec::COOLER_BOOST, value)?;
     Ok(value)
+}
+
+pub(crate) fn cooler_boost_byte(current: u8, on: bool) -> u8 {
+    (current & 0x7F) | (u8::from(on) << 7)
 }
 
 /// Read one fan block.

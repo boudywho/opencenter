@@ -173,6 +173,7 @@ impl EcBus for MockBus {
                         ec::FAN_CURVE_ENABLE => Some((Method::GetAp, 1, 0)),
                         ec::COOLER_BOOST => Some((Method::GetThermal, 3, 0)),
                         ec::WEBCAM => Some((Method::GetDevice, 1, 0)),
+                        ec::DEVICE_BACKLIGHT => Some((Method::GetDevice, 1, 2)),
                         _ => None,
                     };
                     if let Some((method, index, offset)) = mirror {

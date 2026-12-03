@@ -34,6 +34,23 @@
 
 ## Remaining workstreams
 
+### Apply saved Extreme Performance and Balanced
+
+- [x] Resolve the requested MSI record and the installed Base Module mode. Start with the modern one-fan GF63 Thin 11UCX path and stay within the known gaming, non-manual-TDP transition. Accept saved Auto or Cooler Boost, including the Windows power preference override when Intelligent is 1. Refuse transitions from Silent or Super Battery until their additional exit actions are implemented.
+- [x] Add a shared scenario operation in `msi-hw/src/scenario.rs`. Preflight Shift, cooling and both Windows preferences; apply in MSI order (Shift, cooling, then AC/DC preferences), verify, and identify any failed stage. Dry run must never write to either interface. Test ordered writes, short reads, and partial failure with a mock EC and Windows preference provider.
+- [x] Add a shared app entry point with CLI and User Scenario GUI controls. Keep the read-only `scenario` inspection and existing standalone controls.
+- [ ] Compare the applied settings against MSI Center on Windows, including whether the vendor service reasserts its own saved selection.
+
+### Fan dust-check diagnostics
+
+- [x] Decode the modern firmware's fan-check result in `msi-hw/src/fan_check.rs`; expose it in Cooling and `fan check`. Distinguish a start request from an active check and omit the GPU result on single-fan models.
+- [ ] Verify request, active and completed states on a supported laptop before wiring the start button and completion tracking.
+
+### Chassis taillight
+
+- [x] Apply the vendor board/product gate and bit-preserving WMI write in General Settings and the CLI, using OpenCenter's dry-run and read-back path.
+- [ ] Compare the actual lighting and read-back on a supported board and a Creator SKU.
+
 Model policy: identify which bundled and downloaded inputs affect model feature selection; implement exact lookups as formats and precedence are recovered. For User Scenario and cooling, replay each supported scenario with its own fan and power policy, then test apply, restore and resume against the vendor. For monitoring and GPU, implement the identified provider and device gates by feature. For General Settings and lighting, test each end-to-end operation only on a matching board/controller. Add dependencies only after their version, interface and need are established, and track Windows acceptance per model in the parity evidence file.
 
 ## First Windows comparison

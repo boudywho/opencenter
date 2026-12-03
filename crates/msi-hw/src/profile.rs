@@ -170,13 +170,17 @@ pub fn encode(profile: Profile, current: u8) -> u8 {
 ///
 /// Returns the byte that was (or, in dry-run, would be) written.
 pub fn write<B: EcBus>(bus: &mut B, profile: Profile) -> Result<u8> {
-    let current = read(bus)?;
-    if !current.capable {
-        return Err(Error::Unsupported("firmware does not advertise Shift profiles"));
-    }
+    require_capability(read(bus)?)?;
     let value = profile.to_ec();
     bus.write_ec(ec::SHIFT_MODE, value)?;
     Ok(value)
+}
+
+pub(crate) fn require_capability(current: ShiftState) -> Result<()> {
+    if !current.capable {
+        return Err(Error::Unsupported("firmware does not advertise Shift profiles"));
+    }
+    Ok(())
 }
 
 /// Ensure the ABI can drive the EC at all.

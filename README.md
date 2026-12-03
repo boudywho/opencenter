@@ -101,9 +101,12 @@ pipe and no driver to install.
 | MSI battery presets | Mobility, Balanced, and Best for Battery set 100%, 80%, and 60% while preserving the current enable bit | `battery preset balanced` |
 | Battery details | The same Windows provider readings used by MSI Battery Calibration: remaining runtime, charge/discharge rates and capacity | `battery readings` |
 | Webcam switch | MSI's firmware toggle, offered only when the ACPI device block reports support | `webcam [on\|off]` |
+| Chassis taillight | Uses MSI's baseboard and product rules and preserves the other lighting bits on the firmware byte | `taillight [on\|off]` |
 | NVIDIA clocks and utilization | Uses the NVIDIA driver interface called by MSI Center's Monitor module | `gpu telemetry [--watch N]` |
 | Saved MSI User Scenario policy | Read-only view of registry values from an existing MSI Center 2.0 installation | `scenario` |
+| Apply saved MSI preset settings | On GF63 Thin 11UCX, apply saved Extreme Performance or Balanced Shift, supported fan policy and Windows power preferences | `scenario balanced --apply` |
 | Restore MSI's captured fan curves | Uses the existing MSI Center baseline for a matching EC revision and known one- or two-fan model, then selects Auto | `fan restore-msi-baseline` |
+| MSI fan dust-check status | Reads firmware-advertised state and per-fan result without starting a check | `fan check` |
 | Keyboard backlight | `EC 0xD3` bit 7 = on, bits 6:0 = level | `keyboard --level 100` |
 | CPU / GPU temperature | `Get_Temperature(0)[0]`, `[1]` | `status` |
 | Fan RPM (all fans) | `Get_Fan(0)` 16-bit tachs, `RPM = 480 000 / count` | `status` |

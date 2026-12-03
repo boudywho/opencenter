@@ -62,6 +62,16 @@ done
   enumeration. Check battery preset read-back with both settings of the ceiling
   enable bit. See the [parity evidence](docs/re/msi-center-parity.md) for what
   remains unverified.
+- **Saved User Scenario apply:** on a GF63 Thin 11UCX with MSI Center's
+  Extreme Performance or Balanced settings saved, preview `scenario balanced`
+  before using `--apply`. Check Shift, the fitted fan and both Windows
+  preferences. Repeat with Intelligent set to 1 and compare MSI Center's
+  saved selection to the live settings. Observe whether its service later
+  reapplies the saved selection.
+- **Additional General Settings:** compare `fan check` before, during and
+  after a check started in MSI Center. On a supported taillight board, compare
+  `taillight on/off` to the actual light and check that other lighting controls
+  are preserved.
 
 The local installer is unsigned. The SHA-256 file records the local build's
 bytes; it does not provide an Authenticode signature or publisher identity.

@@ -59,13 +59,21 @@ pub struct Opened {
 
 /// Try modern, then legacy, then give up with a diagnosis.
 pub fn open() -> Opened {
+    open_with_repair(true)
+}
+
+pub fn open_without_repair() -> Opened {
+    open_with_repair(false)
+}
+
+fn open_with_repair(repair: bool) -> Opened {
     let mut attempts = Vec::new();
 
     let mut modern = wmi::WmiAcpi::connect();
     if let Err(e) = &modern {
         // A missing firmware class cannot be repaired by starting WMI. Only try
         // after a namespace connection failure, and only if service state warrants it.
-        if e.step == diag::WmiStep::ConnectServer {
+        if repair && e.step == diag::WmiStep::ConnectServer {
             let report = prereq::check();
             if report.elevated && !report.repairable().is_empty() {
                 attempts.push(format!("MSI_ACPI: {}", e.detail()));

@@ -67,6 +67,13 @@ pub fn current(supply: Supply) -> Result<PowerMode> {
     }
 }
 
+/// Verify that the configured mode can be read and that the setter exists.
+pub(crate) fn preflight(supply: Supply) -> Result<PowerMode> {
+    #[cfg(windows)]
+    win::check_setter(supply)?;
+    current(supply)
+}
+
 /// Change one power source at a time and verify the configured value on read-back.
 pub fn set(supply: Supply, requested: PowerMode, mode: Mode) -> Result<()> {
     set_with(supply, requested, mode, current, |supply, requested| {
@@ -175,14 +182,22 @@ mod win {
 
     pub(super) fn set(supply: Supply, requested: PowerMode) -> Result<()> {
         let library = PowrProf::open()?;
-        let address = library.address(match supply {
-            Supply::Ac => s!("PowerSetUserConfiguredACPowerMode"),
-            Supply::Battery => s!("PowerSetUserConfiguredDCPowerMode"),
-        })?;
+        let address = library.address(setter(supply))?;
         // SAFETY: these two exports take a const GUID pointer and return DWORD.
         let write: unsafe extern "system" fn(*const GUID) -> u32 =
             unsafe { std::mem::transmute(address) };
         check(unsafe { write(&requested.guid()) }, "Set")
+    }
+
+    pub(super) fn check_setter(supply: Supply) -> Result<()> {
+        PowrProf::open()?.address(setter(supply)).map(|_| ())
+    }
+
+    fn setter(supply: Supply) -> PCSTR {
+        match supply {
+            Supply::Ac => s!("PowerSetUserConfiguredACPowerMode"),
+            Supply::Battery => s!("PowerSetUserConfiguredDCPowerMode"),
+        }
     }
 }
 

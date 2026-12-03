@@ -71,6 +71,14 @@ not the boundary of this parity effort.
   code. The normal first-run Balanced selection uses ordinal 2 (EC Green), not
   Comfort. `opencenter-cli scenario` inspects existing settings without applying
   them. Its Windows-mode prediction covers the common `setScenario` path.
+- OpenCenter can now apply settings saved for Extreme Performance or Balanced on
+  a GF63 Thin 11UCX through modern WMI and the Windows 11 power APIs. It requires
+  MSI's saved non-TDP marker and a supported starting configuration. It applies
+  saved Shift, Auto or Cooler Boost, and the AC/DC preferences, in that order.
+  Intelligent=1 uses Balanced AC / Efficiency DC. The operation changes live
+  settings while MSI Center retains its own saved selection; its background
+  service may subsequently reapply that selection. Resume, Smart Auto triggers,
+  and transitions into or out of Silent and Super Battery are separate work.
 - `UserScenario.cs:747–986,3438–3465,3624–3715`: Auto disables Cooler Boost,
   reloads the captured `Default_Fan` duties, then clears the custom-curve bit.
   Advanced, High and Menu use separate global curves; the per-scenario value is
@@ -95,6 +103,8 @@ not the boundary of this parity effort.
 | Feature | Observed MSI path | OpenCenter status |
 | --- | --- | --- |
 | Webcam | `C_GeneralSettings.SupportedWebCam` and `EnableWebCam`: modern `Get_Device(1)`, capability byte 1 bit 1, state byte 0 bit 1, EC `0x2E` write. Legacy uses a separate named WMI path. | Modern read, write and verification implemented; Windows acceptance pending. |
+| Chassis taillight | `C_GeneralSettings.cs:685–747` gates by board substring (`14K1`, `15F2`, `15F3`, `15F4`, `14K2`), excludes Creator products, and mirrors `Get_Device(1)[2]` bit 4 through EC `0x2C`. | Read, write and verification implemented; Windows acceptance pending. |
+| Fan dust check | `C_GeneralSettings.cs:257–272,1008–1079` uses modern `Get_Data(0x5B)` for capability, fan count, request, activity and result bits. | Read-only firmware status in Cooling and `fan check`; start and completion tracking pending hardware confirmation. |
 | Panel overdrive, USB charging, Fn/Win | `C_GeneralSettings.cs` has panel/baseboard/CPU rules for overdrive; USB charging and Fn/Win use additional firmware and HID gates in `OmApSvcBroker.CS/WinAndFnChange.cs`. | Mappings are partial; UI/firmware comparison pending. |
 | Mystic Light | `UC_Mystic_Light/Class_PerKey.cs` defines a 64-byte HID feature-report path for `VID_1462&PID_1565`. `MsiHid_x64.dll` uses Windows HID/SetupAPI. Other PIDs and keyboard families have separate paths. | Controller-specific protocol identified; no cross-device or write verification yet. |
 | Calibration | `MSIBatteryCalibration/MainWindow.cs:1516–2169,3029–3044` drives charge/discharge and cleanup across EC, AC simulation, power policy and brightness. The AC simulation byte is shared with other firmware functions. | Presets and readings implemented. The full calibration cycle and cancellation/recovery are pending. |
