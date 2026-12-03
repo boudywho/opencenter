@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.1.1"
 readonly TARGET="x86_64-pc-windows-gnu"
 readonly PROFILE="release"
 readonly APP_NAME="opencenter"
@@ -95,6 +95,13 @@ trap cleanup EXIT INT TERM
 # --- compile -----------------------------------------------------------------
 step "Compiling installer"
 rm -f "${SETUP_FILE}"
+# Refuse to package a binary whose manifest Windows would reject at load time
+# (ERROR_SXS_CANT_GEN_ACTCTX, 14001 — "side-by-side configuration is incorrect").
+step "Validating the embedded application manifest"
+python3 "${REPO_ROOT}/scripts/check-manifest.py" \
+  --exe "${DIST_EXE}" \
+  --exe-optional "${DIST_CLI}"
+
 makensis "${NSIS_VERBOSITY:--V2}" "${NSI_FILE}"
 
 [ -f "${SETUP_FILE}" ] || die "makensis finished but ${SETUP_FILE} was not produced."

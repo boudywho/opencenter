@@ -40,6 +40,7 @@ impl Kind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_hardware(&self) -> bool {
         !matches!(self, Kind::Unavailable)
     }
@@ -127,6 +128,7 @@ pub fn open() -> Opened {
 }
 
 /// Explain an error from the modern transport, including the elevation hint.
+#[allow(dead_code)]
 pub fn explain(err: &Error) -> String {
     // `Error::Wmi` already carries the step/HRESULT detail the transport produced.
     err.to_string()

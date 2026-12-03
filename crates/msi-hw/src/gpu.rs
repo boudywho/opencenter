@@ -15,7 +15,7 @@
 //! A MUX change always requires a restart: the vendor runs `shutdown /s` (S5) so the
 //! firmware can re-train the display path.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::regs::{ec, Method};
 use crate::transport::EcBus;
 

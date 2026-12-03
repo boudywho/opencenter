@@ -2,6 +2,27 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.1.1 — 2026-12-03
+
+Fixes a startup failure introduced in 1.1.0.
+
+### Fixed
+
+* **"The application has failed to start because its side-by-side configuration is
+  incorrect" (ERROR_SXS_CANT_GEN_ACTCTX, 14001).** The embedded manifest declared
+  `processorArchitecture="*"` on the application's own `assemblyIdentity`. A wildcard is
+  only legal on a *dependency*; on an application identity Windows cannot build the
+  activation context and refuses to load the image — before `main()`, so nothing was
+  logged anywhere. The identity now names `amd64`, and the `<dependency>` on
+  Common-Controls v6 is gone (egui paints its own controls; that block was only another
+  way for SxS resolution to fail).
+* `scripts/check-manifest.py` now runs inside `scripts/build-installer.sh` and fails the
+  build on: malformed XML, more than one `assemblyIdentity`, a wildcard or bogus
+  architecture, a version that disagrees with `Cargo.toml`, a missing/incorrect
+  `requestedExecutionLevel`, any `<dependentAssembly>`, more than one embedded manifest,
+  or an embedded copy that differs from the source file. It also walks the PE resource
+  table to confirm exactly one `RT_MANIFEST` (24) resource with id 1.
+
 ## 1.1.0 — 2026-12-03
 
 Compatibility and packaging pass: the app now works on firmware that never had

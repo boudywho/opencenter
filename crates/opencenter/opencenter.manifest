@@ -1,32 +1,38 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!--
-  Side-by-side application manifest for opencenter.exe.
+  Application manifest for opencenter.exe, embedded as RT_MANIFEST (id 1) by build.rs.
 
-  Embedded into the window binary by build.rs (resource RT_MANIFEST, id 1). The same
-  file is what a `mt.exe -manifest ...` / `/MANIFESTINPUT:` step would consume on MSVC;
-  on the GNU toolchain build.rs compiles it through windres instead.
+  Deliberately minimal. Every element here is one Windows has accepted since Vista;
+  anything the SxS parser cannot resolve makes the process fail *before* main() with
+  "the application has failed to start because its side-by-side configuration is
+  incorrect" (ERROR_SXS_CANT_GEN_ACTCTX, 14001), which is a terrible failure mode: the
+  window never appears and nothing gets logged by the app itself.
 
-  Keep `version` in step with the package version in Cargo.toml (x.y.z -> x.y.z.0);
-  build.rs warns when they drift.
+  Two rules learned the hard way:
+
+  * `processorArchitecture` on the *application's own* assemblyIdentity must name the
+    real architecture. `*` is only valid for a *dependency*; with `*` here, Windows
+    cannot build the activation context and refuses to start the image.
+  * No `<dependency>` block. We do not use comctl32-owned dialogs (egui paints its own
+    controls), so pulling in the Common-Controls v6 assembly only adds another thing
+    that can fail to resolve.
+
+  `version` must track Cargo.toml (x.y.z -> x.y.z.0); `scripts/check-manifest.py`
+  enforces that, plus everything above, against the embedded copy in the built exe.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
 
   <assemblyIdentity
       type="win32"
       name="OpenCenter"
-      version="1.0.0.0"
-      processorArchitecture="*"
-      language="*"/>
+      version="1.1.1.0"
+      processorArchitecture="amd64"/>
 
   <description>OpenCenter - offline MSI hardware controls</description>
 
-  <!--
-    Administrator, on purpose. The MSI ACPI surface is a WMI provider exposing methods;
-    a normal user token can enumerate the class but the method calls fail, which is what
-    "MSI_ACPI not reachable" looks like on a plain double-click. Asking for the elevation
-    up front is the fix: the window then either runs with a usable token or does not run
-    at all, instead of opening a window whose every read is unsupported.
-  -->
+  <!-- Administrator, on purpose: the MSI ACPI surface is a WMI provider exposing
+       methods, and a filtered token can enumerate the class but not call it. Asking
+       up front means the window either runs with a usable token or does not run. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -39,36 +45,15 @@
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
-      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
 
-  <!-- Opt in to the Windows 7..11 behaviour sets; 10 and 11 share the same GUID. -->
+  <!-- Windows 10 and 11 share this GUID; older systems ignore an unknown ID. -->
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <!-- Windows 10, Windows 11 -->
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-      <!-- Windows 8.1 -->
-      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
-      <!-- Windows 8 -->
-      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
-      <!-- Windows 7 -->
-      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
     </application>
   </compatibility>
-
-  <!-- Visual styles for the stock dialogs/message boxes the shell may show us. -->
-  <dependency>
-    <dependentAssembly>
-      <assemblyIdentity
-          type="win32"
-          name="Microsoft.Windows.Common-Controls"
-          version="6.0.0.0"
-          processorArchitecture="*"
-          publicKeyToken="6595b64144ccf1df"
-          language="*"/>
-    </dependentAssembly>
-  </dependency>
 
 </assembly>
