@@ -1,0 +1,2 @@
+afbf8d8cf8f64ee930ee9b76748d48ba9fe2af42825fc992c500c69dd5d63454  dist/OpenCenter-1.0.0-setup.exe
+7cd365b7bb3cfe9c7a4e0776de9c2d2ddca87e73361ebc98368df09a8781f8b7  dist/opencenter.exe

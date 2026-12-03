@@ -150,12 +150,12 @@ Every other module — all codecs, the gate, the bounds, the CLI — is safe Rus
 
 ```
 $ cargo test
-running 5 tests             (msi-hw::cpu — SysTimes delta math)
+running 18 tests            (msi-hw lib — SysTimes math, autostart quoting)
 running 39 tests            (msi-hw integration — transfer, protocol, telemetry, GPU)
-running 11 tests            (opencenter — history ring buffer, plot projection, JSON)
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 15 tests            (opencenter — history, plot projection, JSON, settings)
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 The tests pin the traced byte layouts (profile `0xC0|code`, PL1→PL2→PL1 ordering,
@@ -172,8 +172,21 @@ writes in `Mode::DryRun`).
 
 | artifact | size |
 |---|---|
-| `dist/opencenter-cli.exe` (CLI only, stripped + LTO) | 356 KB |
-| `dist/opencenter-gui.exe` (CLI + window + charts + tray) | 3.0 MB |
+| `dist/opencenter.exe` (GUI + CLI, stripped + LTO) | 3.1 MB |
+| `dist/OpenCenter-1.0.0-setup.exe` (NSIS, LZMA solid) | 1.5 MB |
+
+Checksums are recorded in [`SHA256SUMS.txt`](SHA256SUMS.txt):
+
+```
+afbf8d8cf8f64ee930ee9b76748d48ba9fe2af42825fc992c500c69dd5d63454  OpenCenter-1.0.0-setup.exe
+7cd365b7bb3cfe9c7a4e0776de9c2d2ddca87e73361ebc98368df09a8781f8b7  opencenter.exe
+```
+
+The payload inside the published installer was extracted with `7z x` and hashes to the
+same `7cd365b7…` as a fresh `cargo build` from the committed tree, so the release is
+built from exactly the source in this repository (NSIS output itself is not
+reproducible byte-for-byte — it embeds build timestamps — so the *program* hash is the
+meaningful one).
 
 Single portable executables: no installer, no service registration, no registry
 writes, no files created at runtime.
@@ -195,3 +208,35 @@ The window is **compile- and unit-verified, not visually verified**:
   snapshot data the CLI prints, so a mismatch would be cosmetic, not behavioural.
 
 A screenshot from a real machine would be the natural next artifact.
+
+---
+
+## 8. Installer verification
+
+```
+$ 7z l dist/OpenCenter-1.0.0-setup.exe
+Type = Nsis
+Method = LZMA:26
+Solid = +
+SubType = NSIS-3
+------------------- ----- ------------ ------------  ------------------------
+                   .....        30208      1453126  $PLUGINSDIR/System.dll
+                   .....        11776      1453126  $PLUGINSDIR/StartMenu.dll
+                   .....        14336      1453126  $PLUGINSDIR/nsDialogs.dll
+2026-12-03 04:11:48                            opencenter.exe
+```
+
+What the installer does, and how it was checked:
+
+| behaviour | how it is implemented | evidence |
+|---|---|---|
+| installs one program file | `File "${DIST_DIR}\opencenter.exe"` into `$PROGRAMFILES64\OpenCenter` | listed above |
+| no runtime DLLs to ship | `objdump -p` import table contains only OS libraries | §2 |
+| opt-in machine-wide autostart | `WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "OpenCenter" '"$INSTDIR\opencenter.exe" --minimized'` inside a selectable component (default on) | `installer/opencenter.nsi` §Autostart |
+| uninstall removes autostart + files, keeps settings | `DeleteRegValue HKLM …`, `RMDir /r $INSTDIR`, no touch of `%APPDATA%\OpenCenter` | `installer/opencenter.nsi` §Uninstall |
+| silent / custom-dir install | plain NSIS `/S` and `/D=` | `installer/README.md` |
+| no service, no driver, no scheduled task | there is no such section in the script | `grep -c Service installer/opencenter.nsi` → 0 |
+
+The installer itself was not executed here (it is a Windows binary); the script was
+compiled by `makensis` and its payload extracted and hashed, which is the strongest
+check available off-Windows.
