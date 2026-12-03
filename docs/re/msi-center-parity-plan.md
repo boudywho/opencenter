@@ -44,7 +44,8 @@
 ### Fan dust-check diagnostics
 
 - [x] Decode the modern firmware's fan-check result in `msi-hw/src/fan_check.rs`; expose it in Cooling and `fan check`. Distinguish a start request from an active check and omit the GPU result on single-fan models.
-- [ ] Verify request, active and completed states on a supported laptop before wiring the start button and completion tracking.
+- [ ] Implement the System Diagnosis start path with its board, display-language, BIOS and setup gates, then subscribe to its `MSI_Event` completion notification before requesting a check.
+- [ ] Verify request, active and completed states on a supported laptop before claiming fresh results across every firmware version.
 
 ### Chassis taillight
 

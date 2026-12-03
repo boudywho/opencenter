@@ -113,6 +113,20 @@ not the boundary of this parity effort.
 | Whisper and GPU overclock | `GInf2.dll` for Whisper, `gpuControl.exe` with `GInf.dll` for one GPU OC route. `UC_UserScenario` also has a graphics-engine request whose handler still needs to be resolved. | Whisper list matching implemented for the baseline broker; actual controls pending. |
 | GPU switching | Legacy device capability is **byte 1** bit 6 (`C_GeneralSettings.cs:1337–1361`), distinct from **byte 0** bit 6 VGA type. Modern three-mode switching uses a different firmware path. `0xD1` is shared with Battery Boost. | Existing legacy request only; mode and restart behavior still need hardware verification. |
 
+### Fan dust-check start and completion
+
+The shipped `UC_NB_System Diagnosis.dll` (SHA-256
+`09bb1e76ce02b447a7569dc0b27631669fcd9174268a7eee0e9f073eca57c0b1`)
+adds gates beyond the readable firmware bits. Its `UC_NB_Battery_Base`
+visibility check requires modern WMI, board text containing `2651`, MSI's
+display LCID `2052`, a readable `FanDustCheck\SuggestFanDustCheckShown` setup
+value, and a BIOS suffix in `[0x106, 0x300)` (parsed as hex). The click handler
+requires at least `0x112` as well. `RunFanDustChecking` installs a `root\WMI`
+watch for `MSI_Event`, then `FanSmartTest.StartFanCheck` sets `0x5B` bit 5 with
+read-modify-write. `WMIEventMath` reads the result on `MSIEvt & 0xFF == 65`.
+That event is the vendor's completion signal; a cached result or a cleared busy
+bit alone cannot establish that a new check finished.
+
 No vendor executable or driver was added in this checkpoint. The new battery
 readings need Windows' battery provider; NVIDIA readings need the installed
 NVIDIA display driver; webcam and battery preset writes use the existing MSI

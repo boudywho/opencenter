@@ -9,9 +9,6 @@
 //! * `C_GeneralSettings.cs:1019-1079` — `FanResoult`: bit4 = check in progress;
 //!   when clear, bit0..1 = CPU result and bit2..3 = GPU result.
 //! * `FanTest/FanSmartTest.cs:14-110` — same bit layout and result table.
-//!
-//! Starting a check is deliberately not implemented here: this module performs
-//! exactly one `Get_Data(0x5B)` and no writes.
 
 use crate::error::Result;
 use crate::regs::ec;
@@ -58,13 +55,13 @@ pub struct FanCheck {
     pub raw: u8,
     /// bit6: one-fan chassis, so the GPU result is not meaningful.
     pub single_fan: bool,
-    /// bit4: the EC is still running the check; the result fields are `None`.
+    /// bit4: the EC has not made results available yet.
     pub running: bool,
     /// bit5: a start was requested by `StartFanCheck`. Independent of `running`.
     pub start_requested: bool,
-    /// bit0..1 CPU result, once the check is complete.
+    /// bit0..1 CPU result when no request or active check is indicated.
     pub cpu: Option<FanStatus>,
-    /// bit2..3 GPU result, once complete; always `None` on a single-fan model.
+    /// bit2..3 GPU result when idle; always `None` on a single-fan model.
     pub gpu: Option<FanStatus>,
 }
 
@@ -80,7 +77,8 @@ pub fn read(bus: &mut impl EcBus) -> Result<Option<FanCheck>> {
     }
     let single_fan = raw & 0x40 != 0;
     let running = raw & 0x10 != 0;
-    let (cpu, gpu) = if running {
+    let start_requested = raw & 0x20 != 0;
+    let (cpu, gpu) = if running || start_requested {
         (None, None)
     } else {
         (
@@ -92,7 +90,7 @@ pub fn read(bus: &mut impl EcBus) -> Result<Option<FanCheck>> {
         raw,
         single_fan,
         running,
-        start_requested: raw & 0x20 != 0,
+        start_requested,
         cpu,
         gpu,
     }))
@@ -155,9 +153,11 @@ mod tests {
 
     #[test]
     fn start_request_is_independent_of_running() {
-        let check = read(&mut bus(0x80 | 0x20)).unwrap().unwrap();
+        let check = read(&mut bus(0x80 | 0x20 | 0x0F)).unwrap().unwrap();
         assert!(check.start_requested);
         assert!(!check.running);
+        assert_eq!(check.cpu, None);
+        assert_eq!(check.gpu, None);
     }
 
     #[test]
