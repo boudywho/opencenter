@@ -56,6 +56,12 @@ done
   registered, check that a normal elevated launch can enumerate live MSI instances
   and complete `Get_WMI`. Leave writes disabled and compare the fan RPM reading.
   The Linux build cannot validate Windows COM proxy behavior on that machine.
+- **MSI Center parity checkpoint:** compare `scenario`, `battery readings`,
+  and `gpu telemetry` against the same MSI Center 2.0.76.0 installation. Use an
+  advertised modern webcam switch to check `webcam on/off` and actual camera
+  enumeration. Check battery preset read-back with both settings of the ceiling
+  enable bit. See the [parity evidence](docs/re/msi-center-parity.md) for what
+  remains unverified.
 
 The local installer is unsigned. The SHA-256 file records the local build's
 bytes; it does not provide an Authenticode signature or publisher identity.

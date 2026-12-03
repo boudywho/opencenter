@@ -44,6 +44,27 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
         "autostart" => return autostart_cmd(&argv),
         "windows-power" if demo => return Err("windows-power changes Windows settings and does not support --demo".into()),
         "windows-power" => return windows_power_cmd(&argv, mode),
+        "model" => {
+            let hw = open_hardware(demo, Mode::DryRun);
+            model(hw, &argv);
+            return Ok(ExitCode::SUCCESS);
+        }
+        "scenario" => return scenario_cmd(&argv, demo),
+        "fan" if demo && argv.first().is_some_and(|arg| arg == "restore-msi-baseline") => {
+            return Err("fan restore-msi-baseline reads the local MSI installation and does not support --demo".into());
+        }
+        "gpu" if argv.first().is_some_and(|arg| arg == "telemetry") => {
+            if demo {
+                return Err("gpu telemetry uses the installed NVIDIA driver and does not support --demo".into());
+            }
+            return gpu_telemetry_cmd(&argv[1..]);
+        }
+        "battery" if argv.first().is_some_and(|arg| arg == "readings") => {
+            if demo || argv.len() != 1 {
+                return Err("battery readings takes no arguments and does not support --demo".into());
+            }
+            return battery_readings_cmd();
+        }
         "msi-schema" if demo => return Err("msi-schema does not support --demo".into()),
         "msi-schema" => {
             let result = match argv.as_slice() {
@@ -56,7 +77,7 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             println!("{}", result.map_err(|error| error.to_string())?);
             return Ok(ExitCode::SUCCESS);
         }
-        "status" | "st" | "probe" | "model" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" => {}
+        "status" | "st" | "probe" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" | "webcam" => {}
         other => return Err(format!("unknown command '{other}' (try `opencenter-cli help`)")),
     }
     let mut hw = open_hardware(demo, mode)?;
@@ -99,10 +120,6 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             probe(&mut hw, &argv);
             Ok(ExitCode::SUCCESS)
         }
-        "model" => {
-            model(&mut hw, &argv);
-            Ok(ExitCode::SUCCESS)
-        }
         "profile" => {
             let name = argv
                 .first()
@@ -117,8 +134,38 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
         "power" => power_cmd(&mut hw, &argv),
         "battery" => battery_cmd(&mut hw, &argv),
         "keyboard" => keyboard_cmd(&mut hw, &argv),
+        "webcam" => webcam_cmd(&mut hw, &argv),
         _ => unreachable!("hardware command already validated"),
     }
+}
+
+fn scenario_cmd(argv: &[String], demo: bool) -> Result<ExitCode, String> {
+    if demo || !argv.is_empty() {
+        return Err("scenario reads the local MSI Center registry and takes no arguments or --demo".into());
+    }
+    let rows = msi_hw::scenario::installed().map_err(|error| error.to_string())?;
+    if rows.is_empty() {
+        println!("No saved MSI Center 2.0 User Scenario settings found");
+    }
+    for row in rows {
+        let shift = |value: Option<profile::Profile>| value.map_or("unavailable", |p| p.name());
+        let number = |value: Option<u32>| value.map_or_else(|| "unavailable".into(), |n| n.to_string());
+        println!("{} — {}{}", row.index, row.name, if row.selected { " (saved selection)" } else { "" });
+        println!("  Saved Shift: {}; saved fan mode: {}", shift(row.saved_shift), number(row.saved_fan));
+        if let Some(fixed) = row.fixed_shift {
+            println!("  getScenarioDetail Shift override: {}", fixed.name());
+        } else if row.index == 3 {
+            println!("  Shift override: manual when MSI's Support_TDP flag is active");
+        }
+        println!("  setScenario fan mode: {}", number(row.effective_fan));
+        println!("  Saved keyboard level: {}; saved panel brightness: {}", number(row.saved_keyboard), number(row.saved_panel_brightness));
+        if let Some((ac, dc)) = row.windows_modes {
+            println!("  Windows power: plugged in {}; on battery {}", ac.label(), dc.label());
+        } else {
+            println!("  Windows power: no change by this index");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn windows_power_cmd(argv: &[String], mode: Mode) -> Result<ExitCode, String> {
@@ -187,24 +234,34 @@ fn probe(hw: &mut Hw, argv: &[String]) {
     }
 }
 
-fn model(hw: &mut Hw, argv: &[String]) {
+fn model(hw: Result<Hw, String>, argv: &[String]) {
     let table = load_fan_table(argv);
     let whisper = load_whisper_list(argv);
     let m = capability::detect(&table, &whisper);
-    println!("SystemProductName : {}", m.product_name);
+    let (bios, board) = capability::read_firmware_identity();
+    let identity = |value: &str| if value.is_empty() { "unavailable".to_owned() } else { value.to_owned() };
+    println!("SystemProductName : {}", identity(&m.product_name));
+    println!("BaseBoardProduct  : {}", identity(&board));
+    println!("BIOSVersion       : {}", identity(&bios));
     println!("fan count         : {:?}", m.fan_count);
-    println!("whisper mode      : {}", m.whisper_mode);
-    let caps = hw.capabilities();
-    println!("ABI               : {}", caps.abi);
-    println!(
-        "features          : profile={} power={} fan={} cooler={} charge={} kbd={}",
-        caps.profile,
-        caps.power_limits,
-        caps.fan_curve,
-        caps.cooler_boost,
-        caps.charge_limit,
-        caps.keyboard_backlight
-    );
+    println!("Whisper model list: {}", if whisper.is_empty() {
+        "not loaded"
+    } else if m.whisper_mode {
+        "matched"
+    } else {
+        "no match"
+    });
+    match hw {
+        Ok(mut hw) => {
+            println!("ABI               : {}", hw.abi());
+            println!("Webcam switch     : {}", match hw.webcam_state() {
+                Ok(Some(_)) => "advertised".into(),
+                Ok(None) => "not advertised by the modern interface".into(),
+                Err(error) => format!("unknown ({error})"),
+            });
+        }
+        Err(error) => println!("MSI interface     : {error}"),
+    }
 }
 
 fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
@@ -234,6 +291,15 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
         Some("auto") => {
             let r = hw.restore_auto_curve().map_err(|e| e.to_string())?;
             print_report(&r)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("restore-msi-baseline") if argv.len() == 1 => {
+            let table = load_fan_table(argv);
+            let count = capability::detect(&table, &[]).fan_count
+                .ok_or("MSI baseline restore needs a model with a known fan count")?;
+            let baseline = msi_hw::scenario::installed_fan_baseline().map_err(|error| error.to_string())?;
+            let report = hw.restore_msi_fan_baseline(&baseline, count).map_err(|error| error.to_string())?;
+            print_report(&report)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("show") => {
@@ -267,7 +333,7 @@ fn fan_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        _ => Err("fan <cooler-boost|curve|auto|show>".into()),
+        _ => Err("fan <cooler-boost|curve|auto|restore-msi-baseline|show>".into()),
     }
 }
 
@@ -292,6 +358,40 @@ fn autostart_cmd(argv: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some(other) => Err(format!("autostart <on|off|status>, got '{other}'")),
+    }
+}
+
+fn gpu_telemetry_cmd(argv: &[String]) -> Result<ExitCode, String> {
+    let interval = match argv {
+        [] => None,
+        [flag, seconds] if flag == "--watch" => Some(std::time::Duration::from_secs(
+            seconds.parse::<u64>().ok().filter(|n| *n > 0)
+                .ok_or("gpu telemetry --watch needs a positive interval in seconds")?,
+        )),
+        _ => return Err("gpu telemetry [--watch N]".into()),
+    };
+    loop {
+        let readings = msi_hw::nvidia::sample().map_err(|error| error.to_string())?;
+        if interval.is_some() {
+            println!("--- {}", now_stamp());
+        }
+        if readings.is_empty() {
+            println!("No NVIDIA GPU reported by NVAPI");
+        }
+        for reading in readings {
+            println!("{}", reading.name);
+            for (name, value, unit) in [
+                ("Core clock", reading.core_mhz, "MHz"),
+                ("Memory clock", reading.memory_mhz, "MHz"),
+                ("Utilization", reading.utilization_percent.map(u32::from), "%"),
+            ] {
+                println!("  {name}: {}", format_reading(value, unit));
+            }
+        }
+        match interval {
+            Some(wait) => std::thread::sleep(wait),
+            None => return Ok(ExitCode::SUCCESS),
+        }
     }
 }
 
@@ -425,6 +525,15 @@ fn power_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
 }
 
 fn battery_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
+    if let [command, selected] = argv {
+        if command == "preset" {
+            let preset = battery::ChargePreset::parse(selected)
+                .ok_or("Expected battery preset: mobility, balanced, or battery")?;
+            let report = hw.set_charge_preset(preset).map_err(|error| error.to_string())?;
+            print_report(&report)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     let mut limit: Option<u8> = None;
     let mut disable = false;
     let mut i = 0;
@@ -464,6 +573,45 @@ fn battery_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
             "OS battery: {}% (AC {}, charging {})",
             os.percent, os.ac_online, os.charging
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn battery_readings_cmd() -> Result<ExitCode, String> {
+    if let Some(os) = battery::os_status() {
+        println!("OS battery: {}% (AC {}, charging {})", os.percent, os.ac_online, os.charging);
+        println!("Remaining runtime: {}", format_reading(os.remaining_seconds, "s"));
+    } else {
+        println!("OS battery status unavailable");
+    }
+    let packs = battery::pack_readings().map_err(|error| error.to_string())?;
+    if packs.is_empty() {
+        println!("No active battery reported by Windows WMI");
+    }
+    for (index, pack) in packs.iter().enumerate() {
+        println!("Battery {}:", index + 1);
+        for (label, value, unit) in pack.fields() {
+            println!("  {label}: {}", format_reading(value, unit));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn format_reading(value: Option<u32>, unit: &str) -> String {
+    value.map_or_else(|| "unavailable".into(), |value| format!("{value} {unit}"))
+}
+
+fn webcam_cmd(hw: &mut Hw, argv: &[String]) -> Result<ExitCode, String> {
+    match argv {
+        [] => match hw.webcam_state().map_err(|error| error.to_string())? {
+            Some(enabled) => println!("MSI webcam switch: {}", if enabled { "on" } else { "off" }),
+            None => println!("MSI webcam switch unavailable"),
+        },
+        [selected] if matches!(selected.as_str(), "on" | "off") => {
+            let report = hw.set_webcam(selected == "on").map_err(|error| error.to_string())?;
+            print_report(&report)?;
+        }
+        _ => return Err("webcam [on|off] [--apply]".into()),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -639,12 +787,10 @@ fn load_fan_table(argv: &[String]) -> fan::FanTable {
 }
 
 fn load_whisper_list(argv: &[String]) -> Vec<String> {
-    if let Some(path) = arg_value(argv, "--whisper-list") {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            return capability::parse_whisper_list(&text);
-        }
-    }
-    Vec::new()
+    let path = arg_value(argv, "--whisper-list").map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().map(|exe| exe.with_file_name("WhisperModeList.txt")));
+    path.and_then(|path| std::fs::read_to_string(path).ok())
+        .map_or_else(Vec::new, |text| capability::parse_whisper_list(&text))
 }
 
 fn arg_value(argv: &[String], flag: &str) -> Option<String> {
@@ -667,11 +813,13 @@ commands:
   status [--demo] [--json] [--watch N]   read-only snapshot; --json for scripts,
                                --watch N to poll every N seconds in-process
   probe [--ec-dump]            dump every ABI block (read-only calibration tool)
-  model [--fan-table FILE]     model detection and capability flags
+  model [--fan-table FILE] [--whisper-list FILE]  model and interface diagnostics
   profile <name>               comfort|green|eco|user|sport|powersurge|manual
+  scenario                     inspect saved MSI Center 2.0 User Scenario settings
   fan cooler-boost <on|off>    EC 0x98 bit 7
   fan curve <idx> p1..p6       fan curve, idx 1 = CPU, 2 = GPU
   fan auto                     restore the EC's own curve (EC 0xD4 bit 7)
+  fan restore-msi-baseline     restore MSI Center's captured default duties, then Auto
   fan show                     read fan blocks
   power --pl1 N --pl2 N        power limits (safe ordering, needs both)
         [--pl-max N] [--dynamic-boost N] [--thermal N]
@@ -679,9 +827,13 @@ commands:
   windows-power ac|battery efficiency|balanced|performance [--apply]
   msi-schema [install <msiapcfg.dll> [--apply]]  inspect or register MSI's WMI schema
   gpu [--discrete [--confirm-gpu-switch]]   GPU / display-path state; legacy request
+  gpu telemetry [--watch N]    NVIDIA utilization and clocks without MSI WMI
   autostart <on|off|status>    manage the GUI's Windows logon task
   battery [--limit N] [--disable]
+  battery preset mobility|balanced|battery [--apply]
+  battery readings             Windows battery rates, capacity and runtime
   keyboard [--level N] [--off]
+  webcam [on|off]              MSI firmware camera switch on supported models
 
 safety:
   * ACPI WMI only - no kernel driver, no port I/O, no pipe, no service
@@ -822,6 +974,16 @@ mod tests {
             let args = args.map(str::to_owned);
             assert!(run(&args, Mode::Apply).unwrap_err().contains("--demo"));
         }
+    }
+
+    #[test]
+    fn msi_battery_presets_work_in_demo_but_windows_readings_do_not() {
+        use super::*;
+
+        let preset = ["battery", "preset", "balanced", "--demo"].map(str::to_owned);
+        assert_eq!(run(&preset, Mode::Apply).unwrap(), ExitCode::SUCCESS);
+        let readings = ["battery", "readings", "--demo"].map(str::to_owned);
+        assert!(run(&readings, Mode::DryRun).unwrap_err().contains("--demo"));
     }
 
     #[test]

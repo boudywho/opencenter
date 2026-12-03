@@ -1,0 +1,37 @@
+# MSI Center Laptop Parity Implementation Plan
+
+**Goal:** Reproduce MSI Center 2.0.76.0 laptop behavior in OpenCenter, with per-model evidence.
+
+**Architecture:** Keep firmware operations behind `msi-hw` and use the same OS or vendor transport shown by the shipped modules. Expose completed operations through the existing GUI and CLI. Track evidence and remaining gaps in [MSI Center laptop parity](msi-center-parity.md).
+
+## First independent slice: battery
+
+- [x] Reuse `battery.rs`, `Hardware` and the existing write gate for the vendor's Mobility, Balanced and Best for Battery modes. Assert 100/80/60 keep EC `0xD7` bit 7 in both states, dry-run sends no writes, and read-back is checked.
+- [x] Read the calibration tool's Windows battery fields using `wmi.rs` and `battery.rs`. Match active battery rows by WMI instance name so a pack's full capacity cannot be attributed to another pack. Treat unknown flags and values as unavailable and test the normalization.
+- [x] Add the presets and read-only readings to the GUI Battery tab and the CLI. Keep custom `--limit` and `--disable` behavior. `battery readings` must not require MSI ACPI or allow demo data to be confused with real data.
+- [x] Run the Linux workspace suite and the Windows-target check.
+- [ ] Compare live battery readings and preset read-back; exercise calibration and its recovery on Windows hardware.
+
+## NVIDIA monitoring
+
+- [x] Port the NVIDIA-clock and utilization readers from the embedded monitor's NVAPI path to `crates/msi-hw/src/nvidia.rs`. Assert ABI layout, MSI's clock scaling and utilization-domain behavior. Use the driver-installed System32 DLL and treat absent metrics distinctly from zero.
+- [x] Add `gpu telemetry [--watch N]` to the CLI and on-demand NVIDIA metrics to the GUI GPU tab. Keep the existing MUX command independent.
+- [x] Check Windows compilation.
+- [ ] Compare readings against MSI Center on Windows hardware.
+
+## General Settings: webcam
+
+- [x] Add the modern ACPI firmware switch through the existing write gate. Test that `Get_Device(1)[1]` bit 1 gates writes and `Get_Device(1)[0]` bit 1 is the only bit changed when writing EC `0x2E`.
+- [x] Expose `webcam [on|off]` in the CLI and the control in the GUI only when the firmware reports support.
+- [ ] Compare webcam device enumeration and state on a supported Windows laptop. Trace the legacy named WMI route separately.
+
+## Model, User Scenario and fan baseline
+
+- [x] Decode the shipped package manifest and expose an offline component/dependency inventory. Correct the MSI Center 2.0 Whisper model-list lookup.
+- [x] Separate saved Shift enum ordinals from EC codes and expose User Scenario values and known overrides through the CLI.
+- [x] Implement the separate captured-baseline restore operation with a matching EC revision, known fan count, preflight, dry-run, and read-back.
+- [ ] Compare the baseline against the running vendor installation and capture scenario transitions on the GF63 Thin 11UCX and other representative boards before hardware acceptance of combined scenario apply and resume.
+
+## Remaining workstreams
+
+Model policy: identify which bundled and downloaded inputs affect model feature selection; implement exact lookups as formats and precedence are recovered. For User Scenario and cooling, replay each supported scenario with its own fan and power policy, then test apply, restore and resume against the vendor. For monitoring and GPU, implement the identified provider and device gates by feature. For General Settings and lighting, test each end-to-end operation only on a matching board/controller. Add dependencies only after their version, interface and need are established, and track Windows acceptance per model in the parity evidence file.

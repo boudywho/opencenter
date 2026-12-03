@@ -16,7 +16,7 @@ use crate::transport::EcBus;
 /// The seven profile codes the original can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Profile {
-    /// `ShiftType.ComfortMode`, code 0 — the power-on default.
+    /// `ShiftType.ComfortMode`, EC code 0.
     Comfort,
     /// `ShiftType.GreenMode`, code 1.
     Green,
@@ -43,8 +43,7 @@ impl Profile {
         Profile::Manual,
     ];
 
-    /// Numeric `ShiftType` value, which is also the value stored in
-    /// `Component\Base Module\<n>_Scenario\Performance`.
+    /// Encoded low bits of EC `0xD2`, distinct from the vendor's `ShiftType` ordinal.
     pub fn code(self) -> u8 {
         match self {
             Profile::Comfort => 0,
@@ -66,6 +65,20 @@ impl Profile {
             4 => Profile::Sport,
             5 => Profile::PowerSurge,
             6 => Profile::Manual,
+            _ => return None,
+        })
+    }
+
+    /// MSI's `ShiftType` enum as stored in `<n>_Scenario\Performance`.
+    pub fn from_msi_shift_type(ordinal: u32) -> Option<Self> {
+        Some(match ordinal {
+            0 => Self::Sport,
+            1 => Self::Comfort,
+            2 => Self::Green,
+            3 => Self::Eco,
+            4 => Self::User,
+            5 => Self::PowerSurge,
+            6 => Self::Manual,
             _ => return None,
         })
     }

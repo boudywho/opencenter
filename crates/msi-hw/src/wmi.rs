@@ -43,7 +43,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARENUM, VT_ARRAY, VT_BSTR,
-    VT_UI1, VT_UNKNOWN,
+    VT_I4, VT_UI1, VT_UI4, VT_UNKNOWN,
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
@@ -210,12 +210,36 @@ impl Session {
         max: usize,
         f: &mut dyn FnMut(&IWbemClassObject) -> bool,
     ) -> core::result::Result<usize, WmiError> {
+        self.enumerate(wql, step, timeout_ms, max, false, f)
+    }
+
+    /// Like `for_each`, but a timeout is an incomplete query rather than exhaustion.
+    pub(crate) fn for_each_complete(
+        &self,
+        wql: &str,
+        step: WmiStep,
+        timeout_ms: i32,
+        max: usize,
+        f: &mut dyn FnMut(&IWbemClassObject) -> bool,
+    ) -> core::result::Result<usize, WmiError> {
+        self.enumerate(wql, step, timeout_ms, max, true, f)
+    }
+
+    fn enumerate(
+        &self,
+        wql: &str,
+        step: WmiStep,
+        timeout_ms: i32,
+        max: usize,
+        strict_timeout: bool,
+        f: &mut dyn FnMut(&IWbemClassObject) -> bool,
+    ) -> core::result::Result<usize, WmiError> {
         let operation = format!("ExecQuery({wql})");
         let enumerator = self.query(wql, step)?;
 
         let mut seen = 0usize;
         while seen < max {
-            match next_object(&enumerator, timeout_ms, step, &operation)? {
+            match next_object(&enumerator, timeout_ms, step, &operation, strict_timeout)? {
                 Some(object) => {
                     seen += 1;
                     if !f(&object) {
@@ -280,6 +304,7 @@ fn next_object(
     timeout_ms: i32,
     step: WmiStep,
     operation: &str,
+    strict_timeout: bool,
 ) -> core::result::Result<Option<IWbemClassObject>, WmiError> {
     let mut slot: [Option<IWbemClassObject>; 1] = [None];
     let mut returned = 0u32;
@@ -289,8 +314,10 @@ fn next_object(
     if returned >= 1 {
         return Ok(slot[0].take());
     }
-    if hr.is_ok() || hr.0 == WBEM_S_FALSE || hr.0 == WBEM_S_TIMEDOUT || hr.0 == WBEM_S_NO_MORE_DATA
-    {
+    if hr.0 == WBEM_S_TIMEDOUT && strict_timeout {
+        return Err(WmiError::new(step, hr_u32(hr), format!("{operation} timed out")));
+    }
+    if hr.is_ok() || hr.0 == WBEM_S_FALSE || hr.0 == WBEM_S_NO_MORE_DATA {
         return Ok(None);
     }
     Err(WmiError::new(
@@ -309,6 +336,32 @@ fn next_object(
 /// Read-only: the variant is cleared before returning, so nothing leaks.
 #[allow(unsafe_code)]
 pub(crate) fn string_property(object: &IWbemClassObject, name: &str) -> Option<String> {
+    read_property(object, name, variant_text)
+}
+
+/// Read a CIM uint32 property. WMI marshals it as VT_I4, preserving the bits.
+/// https://learn.microsoft.com/en-us/windows/win32/wmisdk/numbers
+#[allow(unsafe_code)]
+pub(crate) fn uint32_property(object: &IWbemClassObject, name: &str) -> Option<u32> {
+    read_property(object, name, |var| {
+        // SAFETY: the VARIANT tag selects the active union member.
+        unsafe {
+            let inner = &*var.Anonymous.Anonymous;
+            match inner.vt {
+                VT_I4 => Some(inner.Anonymous.lVal as u32),
+                VT_UI4 => Some(inner.Anonymous.ulVal),
+                _ => None,
+            }
+        }
+    })
+}
+
+#[allow(unsafe_code)]
+fn read_property<T>(
+    object: &IWbemClassObject,
+    name: &str,
+    decode: impl FnOnce(&VARIANT) -> Option<T>,
+) -> Option<T> {
     let wname = wide(name);
     let mut var = VARIANT::default();
     // SAFETY: `wname` is NUL-terminated and outlives the call; `var` is a
@@ -318,7 +371,7 @@ pub(crate) fn string_property(object: &IWbemClassObject, name: &str) -> Option<S
             .Get(PCWSTR::from_raw(wname.as_ptr()), 0, &mut var, None, None)
             .is_ok()
     };
-    let value = if filled { variant_text(&var) } else { None };
+    let value = filled.then(|| decode(&var)).flatten();
     // SAFETY: `var` is either untouched (VT_EMPTY) or owned by us; VariantClear
     // releases whatever it holds exactly once.
     unsafe {

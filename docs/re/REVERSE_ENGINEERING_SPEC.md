@@ -35,7 +35,7 @@ DCv2/Package/MSI Center SDK.exe       Inno Setup 5.4.2 (u), 262 MB  → nested P
     ├── app/MsiHid.dll                 native HID transport
     ├── app/NB_Support.dll
     ├── app/gcapi_dll.dll              GPU/display control (native)
-    ├── app/Data/PackageDataV2.dat     model→feature capability database  (247 KiB)
+    ├── app/Data/PackageDataV2.dat     component support and dependency manifest (247 KiB)
     ├── app/Data/DefineBaseV1.dat      base feature definitions
     ├── app/Data/CreatorDataV2.dat     creator-mode definitions
     ├── app/Data/GameDataV4.dat        game profiles
@@ -231,16 +231,18 @@ cited to the consumer that decodes it.
 **Verified encoding** (`Shift.cs`, `ShiftType` enum and `CalculateNewShiftModeValueInEC`):
 
 ```
-value = 0xC0 | code          // bit7 = shift capable, bit6 = shift activated, bits1:0 = code
+value = 0xC0 | code          // bit7 = shift capable, bit6 = shift activated, bits2:0 = code
 code: Comfort=0, Green=1, ECO=2, User=3, Sport=4, PowerSurge=5, Manual=6
+ShiftType ordinal (saved Performance): Sport=0, Comfort=1, Green=2, ECO=3,
+                                       User=4, PowerSurge=5, Manual=6
 write: Set_Data(0xD2, [value])
 read : Get_AP(param 0, 6 bytes) -> Data[2]
 legacy fallback: root\WMI  SELECT System FROM MSI_System  (index 7)
 ```
 
-Default *User Scenario* set exposed by the UI (`Scenario_Index.Index`):
-`1` = Extreme Performance, `2` = Balanced, `3` = User/Manual, `4` = Silent,
-`5` = Intelligent (auto). `setScenario()` maps the UI index to
+The notebook Base Module UI (`UC_User_Scenario.ScenarioIndex_UI_Change`) uses
+`1` = Extreme Performance, `2` = Balanced, `3` = Silent, `4` = Super Battery,
+`5` = User/Customize. Intelligent is a separate setting. `setScenario()` maps the UI index to
 `setShift(Scenario_Info.Performance)` → `Shift.CurrentShiftType` → EC 0xD2, plus
 `setFan(Scenario_Info.Fan)`, `Set_TDP()` and `setPowerMode(Index)`.
 
@@ -364,9 +366,12 @@ IOCTL access.
 |---|---|
 | 1 Extreme | Performance / Performance |
 | 2 Balanced | Balanced / Balanced |
-| 3 User | (none — leaves the scheme) |
-| 4 Silent | Effective / Effective |
-| 5 Intelligent | Balanced / Effective |
+| 3 Silent | (none — leaves the scheme) |
+| 4 Super Battery | Effective / Effective |
+| 5 User / Customize | Balanced / Effective |
+
+`Set_TDP()` selects Windows mode index 5 regardless of the scenario if the
+separate `Intelligent` registry value is 1.
 
 ---
 
@@ -396,9 +401,9 @@ shipping an always-on SYSTEM broker.
 * Whisper-mode support: `WhisperModeList.txt` — comma separated model codes
   (`15G,17N,157,15F2,…,1861,1862`).
 * USB-LED chassis: `USB_LED.txt`.
-* Feature capability database: `Data/PackageDataV2.dat` (247 KiB, proprietary
-  container, not decoded) and the registry tree
-  `HKLM\SOFTWARE\WOW6432Node\MSI\MSI Center\Component\Base Module\…`.
+* Component support manifest: [`Data/PackageDataV2.dat`](dat-formats.md), decoded.
+  The registry tree `HKLM\SOFTWARE\WOW6432Node\MSI\MSI Center\Component\Base Module\…`
+  and firmware probes supply separate control-level policy and state.
 
 **Fallback behaviour** in the original: if `WmiMajorVersion < 2` every hardware
 feature silently degrades to the driver/port path; if a capability flag is
@@ -480,7 +485,7 @@ firmware/ASL image.
 | 7 | `Get_Thermal(0..2)`, `Get_AP(2..3)`, `Get_Fan(3)` | **open** — no consumer in any shipped binary; the rewrite reads them only in `probe` |
 | 8 | Firmware-side EC offsets behind `Get_Fan` / `Get_Temperature` | **open** — resolved by the ACPI/BIOS ASL, not present in the package; irrelevant to this design because the ACPI methods are the interface |
 | 9 | EC page banking (`Get_EC` bit6) | **open** — nothing in the managed layer addresses offsets ≥ 0x100 |
-| 10 | `PackageDataV2.dat` capability DB | **identified, not decoded** — container is `!!MSI!!` + base64 armored ciphertext; gating uses the ACPI handshake + `Fan.txt` instead |
+| 10 | `PackageDataV2.dat` component manifest | [Decoded](dat-formats.md). The 1.2.3 rewrite gates controls through the ACPI interface and `Fan.txt`; it does not use this manifest for optional module visibility. |
 | 11 | Inno 6.7 module payloads | **loader fully reversed, extraction still blocked** by the 6.7.0 header tail; the payload inventory recovered statically shows these modules ship only DLLs already analysed (`API_*`) and no config data — `analysis/findings/inno-rev2.md` |
 
 Remaining live-probing value is now small: `probe` still dumps every block so a user can

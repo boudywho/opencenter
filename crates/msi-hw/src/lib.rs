@@ -30,10 +30,12 @@ pub mod fan;
 pub mod gate;
 pub mod gpu;
 pub mod keyboard;
+pub mod nvidia;
 pub mod power;
 pub mod prereq;
 pub mod profile;
 pub mod regs;
+pub mod scenario;
 pub mod schema;
 pub mod telemetry;
 pub mod wire;
@@ -304,23 +306,88 @@ impl<B: EcBus + 'static> Hardware<B> {
         })
     }
 
+    /// Restore MSI Center's captured duties before switching to automatic cooling.
+    pub fn restore_msi_fan_baseline(
+        &mut self,
+        baseline: &scenario::SavedFanBaseline,
+        fan_count: u8,
+    ) -> Result<WriteReport> {
+        if self.abi() < Abi::V2 || !(1..=2).contains(&fan_count) {
+            return Err(Error::Unsupported("MSI baseline restore requires modern WMI and a known one- or two-fan model"));
+        }
+        let version = telemetry::read_ec_string(&mut self.bus)?;
+        if version != baseline.ec_version {
+            return Err(Error::Unsupported("the saved MSI fan baseline does not match the live EC revision"));
+        }
+        let channels = &baseline.curves[..usize::from(fan_count)];
+        let (_, actions, _) = self.gated(|bus| {
+            let mut blocks = Vec::with_capacity(channels.len());
+            for (slot, points) in channels.iter().enumerate() {
+                if points.iter().all(|&duty| duty == 0) {
+                    return Err(Error::Unsupported("the saved MSI fan baseline has an all-zero curve for a fitted fan"));
+                }
+                let current = fan::read_fan(bus, slot as u8 + 1)?;
+                blocks.push((current.index, current.with_points(points)));
+            }
+            let boost = fan::read_cooler_boost(bus)?.raw & !0x80;
+            bus.read_block(regs::Method::GetAp, 1, 3)?;
+            // MSI's Auto restores the captured duties and then clears custom mode.
+            // Keep the live mode intact during the block writes.
+            bus.write_ec(regs::ec::COOLER_BOOST, boost)?;
+            for (index, block) in blocks {
+                bus.call(regs::Method::SetFan, index, &block)?;
+            }
+            let curve_mode = bus.read_block(regs::Method::GetAp, 1, 3)?[0];
+            bus.write_ec(regs::ec::FAN_CURVE_ENABLE, curve_mode & !0x80)
+        })?;
+        let verified = self.mode.is_apply().then(|| {
+            let mut matches = !fan::read_cooler_boost(&mut self.bus)?.enabled
+                && !fan::custom_curve_active(&mut self.bus)?;
+            for (slot, points) in channels.iter().enumerate() {
+                matches &= fan::read_fan(&mut self.bus, slot as u8 + 1)?.points() == *points;
+            }
+            Ok::<_, Error>(matches)
+        }).transpose().map_err(|error| Error::Other(format!("MSI fan restore was sent, but read-back failed: {error}")))?;
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail: if self.mode.is_apply() {
+                format!("requested MSI baseline and Auto for {fan_count} fan(s)")
+            } else {
+                format!("would restore the MSI baseline and select Auto for {fan_count} fan(s)")
+            },
+        })
+    }
+
     pub fn set_charge_limit(&mut self, percent: u8, enabled: bool) -> Result<WriteReport> {
-        let (value, actions, suppressed) = self.gated(|g| battery::write(g, percent, enabled))?;
+        self.set_charge_ceiling(percent, Some(enabled))
+    }
+
+    pub fn set_charge_preset(&mut self, preset: battery::ChargePreset) -> Result<WriteReport> {
+        let mut report = self.set_charge_ceiling(preset.percent(), None)?;
+        report.detail = format!("{}: {}", preset.label(), report.detail);
+        Ok(report)
+    }
+
+    fn set_charge_ceiling(&mut self, percent: u8, enabled: Option<bool>) -> Result<WriteReport> {
+        let (value, actions, suppressed) = self.gated(|g| battery::write_ceiling(g, percent, enabled))?;
+        let target = battery::ChargeLimit::parse(value);
         let verified = if self.mode.is_apply() {
-            Some(battery::verify(&mut self.bus, percent, enabled).is_ok())
+            Some(battery::verify(&mut self.bus, target.percent, target.enabled).is_ok())
         } else {
             None
         };
         let detail = match verified {
             Some(true) => format!(
                 "charge ceiling {percent}% {} verified (EC 0xD7 = 0x{value:02X})",
-                if enabled { "enabled" } else { "disabled" }
+                if target.enabled { "enabled" } else { "disabled" }
             ),
             Some(false) => "wrote EC 0xD7 but read-back mismatched".to_string(),
             None => format!(
                 "would write EC 0xD7 = 0x{value:02X} ({}% {}) ({} suppressed)",
                 percent,
-                if enabled { "enabled" } else { "disabled" },
+                if target.enabled { "enabled" } else { "disabled" },
                 suppressed
             ),
         };
@@ -358,6 +425,28 @@ impl<B: EcBus + 'static> Hardware<B> {
     /// Read the GPU / display-path state (no writes).
     pub fn gpu_state(&mut self) -> Result<gpu::GpuState> {
         gpu::read(&mut self.bus)
+    }
+
+    /// State of MSI's firmware camera switch; `None` when the firmware does not offer it.
+    pub fn webcam_state(&mut self) -> Result<Option<bool>> {
+        Ok(read_webcam_byte(&mut self.bus)?.map(|value| value & 2 != 0))
+    }
+
+    pub fn set_webcam(&mut self, enabled: bool) -> Result<WriteReport> {
+        let (_, actions, _) = self.gated(|bus| {
+            let current = read_webcam_byte(bus)?.ok_or(Error::Unsupported("MSI webcam switch"))?;
+            let next = (current & !2) | (u8::from(enabled) << 1);
+            bus.write_ec(regs::ec::WEBCAM, next)
+        })?;
+        let verified = self.mode.is_apply()
+            .then(|| self.webcam_state().map(|value| value == Some(enabled)))
+            .transpose()?;
+        Ok(WriteReport {
+            applied: self.mode.is_apply(),
+            actions,
+            verified,
+            detail: format!("MSI webcam switch {}", state(enabled)),
+        })
     }
 
     /// Legacy "switch to the discrete GPU" request (`EC 0xD1`).
@@ -426,6 +515,16 @@ impl<B: EcBus + 'static> Hardware<B> {
             detail,
         })
     }
+}
+
+// C_GeneralSettings.SupportedWebCam / EnableWebCam: Get_Device(1) byte 1
+// carries the capability; byte 0 is the value mirrored to EC 0x2E.
+fn read_webcam_byte(bus: &mut impl EcBus) -> Result<Option<u8>> {
+    if bus.abi() < Abi::V2 {
+        return Ok(None);
+    }
+    let device = bus.read_block(regs::Method::GetDevice, 1, 6)?;
+    Ok((device[1] & 2 != 0).then_some(device[0]))
 }
 
 fn state(on: bool) -> &'static str {

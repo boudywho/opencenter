@@ -50,7 +50,7 @@ impl Tab {
             Tab::Cooling => "Cooling",
             Tab::Power => "User Scenario",
             Tab::Battery => "Battery",
-            Tab::Input => "Keyboard",
+            Tab::Input => "Keyboard & Webcam",
             Tab::Gpu => "GPU",
             Tab::Settings => "Settings",
         }
@@ -116,8 +116,11 @@ struct App {
     thermal: u8,
     charge_pct: u8,
     charge_on: bool,
+    battery_details: Option<msi_hw::Result<Vec<battery::PackReadings>>>,
+    battery_query: Option<std::sync::mpsc::Receiver<msi_hw::Result<Vec<battery::PackReadings>>>>,
     kbd_level: u8,
     kbd_on: bool,
+    webcam: msi_hw::Result<Option<bool>>,
     fan_index: u8,
     curve: [u8; regs::limits::FAN_CURVE_POINTS],
 
@@ -126,6 +129,8 @@ struct App {
     measured_fans: Option<u8>,
     autostart: Option<bool>,
     confirm_gpu: bool,
+    nvidia_details: Option<msi_hw::Result<Vec<msi_hw::nvidia::Reading>>>,
+    nvidia_query: Option<std::sync::mpsc::Receiver<msi_hw::Result<Vec<msi_hw::nvidia::Reading>>>>,
     show_probe: bool,
     probe_text: String,
     repair_result: Option<std::sync::mpsc::Receiver<Vec<msi_hw::prereq::RepairOutcome>>>,
@@ -186,14 +191,19 @@ impl App {
             thermal: 87,
             charge_pct: 80,
             charge_on: true,
+            battery_details: None,
+            battery_query: None,
             kbd_level: 100,
             kbd_on: true,
+            webcam: Ok(None),
             fan_index,
             curve: [30, 40, 50, 60, 80, 95],
             model,
             measured_fans: None,
             autostart: None,
             confirm_gpu: false,
+            nvidia_details: None,
+            nvidia_query: None,
             show_probe: false,
             probe_text: String::new(),
             repair_result: None,
@@ -278,6 +288,9 @@ impl App {
     }
 
     fn refresh(&mut self, now: f64) {
+        if self.tab == Tab::Input {
+            self.webcam = self.hw.webcam_state();
+        }
         // Windows provides CPU load even when the laptop has no MSI WMI interface.
         let load = cpu::sample().and_then(|current| {
             self.cpu_prev.replace(current).map(|previous| cpu::SysTimes::load_percent(previous, current))
@@ -495,6 +508,10 @@ fn card(ui: &mut egui::Ui, title: &str, value: String, colour: Color32) {
 }
 
 /// A row of "label — value" with consistent alignment.
+fn format_reading(value: Option<u32>, unit: &str) -> String {
+    value.map_or_else(|| "unavailable".into(), |value| format!("{value} {unit}"))
+}
+
 fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).weak());
@@ -664,6 +681,9 @@ impl eframe::App for App {
                 let selected = self.tab == tab;
                 let button = egui::Button::new(tab.label()).selected(selected).frame(selected);
                 if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
+                    if !selected && tab == Tab::Input {
+                        self.webcam = self.hw.webcam_state();
+                    }
                     self.tab = tab;
                 }
             }
@@ -1061,6 +1081,17 @@ impl App {
                         self.notify("curve reloaded from the EC");
                     }
                 });
+                if ui.add_enabled(
+                    self.sample_error.is_none() && self.model.fan_count.is_some_and(|count| (1..=2).contains(&count))
+                        && self.hw.abi() >= msi_hw::Abi::V2,
+                    egui::Button::new("Restore MSI Center's saved curves"),
+                ).on_hover_text("Uses the default curves captured by an existing MSI Center installation for this EC revision.").clicked() {
+                    if let Some(count) = self.model.fan_count {
+                        let report = msi_hw::scenario::installed_fan_baseline()
+                            .and_then(|baseline| self.hw.restore_msi_fan_baseline(&baseline, count));
+                        self.report(report);
+                    }
+                }
             });
 
             section(ui, "Fan inventory", |ui| {
@@ -1265,6 +1296,19 @@ impl App {
     }
 
     fn tab_battery(&mut self, ui: &mut egui::Ui) {
+        if let Some(query) = &self.battery_query {
+            match query.try_recv() {
+                Ok(result) => {
+                    self.battery_details = Some(result);
+                    self.battery_query = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.battery_details = Some(Err(Error::Other("Windows battery query stopped".into())));
+                    self.battery_query = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Charge ceiling", |ui| {
                 if self.sample_error.is_some() || !self.has_reading("charge ceiling") {
@@ -1284,28 +1328,66 @@ impl App {
                     .text("ceiling (%)"),
                 );
                 ui.checkbox(&mut self.charge_on, "limit enabled");
-                ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
-                        let (p, on) = (self.charge_pct, self.charge_on);
-                        let r = self.hw.set_charge_limit(p, on);
-                        self.report(r);
-                    }
-                    for preset in [60u8, 80, 100] {
-                        if ui.button(format!("{preset}%")).clicked() {
-                            self.charge_pct = preset;
-                            self.charge_on = preset < 100;
+                if ui.button("Apply custom ceiling").clicked() {
+                    let r = self.hw.set_charge_limit(self.charge_pct, self.charge_on);
+                    self.report(r);
+                }
+                ui.separator();
+                ui.label("MSI battery presets preserve the current limit-enable bit.");
+                ui.horizontal_wrapped(|ui| {
+                    for preset in battery::ChargePreset::ALL {
+                        if ui.button(format!("{} ({}%)", preset.label(), preset.percent())).clicked() {
+                            let report = self.hw.set_charge_preset(preset);
+                            if report.as_ref().is_ok_and(|r| r.verified == Some(true)) {
+                                self.charge_pct = preset.percent();
+                                self.charge_on = battery::read(self.hw.bus_mut())
+                                    .map_or(self.charge_on, |value| value.enabled);
+                            }
+                            self.report(report);
                         }
                     }
                 });
             });
 
-            if let Some(os) = battery::os_status() {
-                section(ui, "Battery (Windows)", |ui| {
+            section(ui, "Battery (Windows)", |ui| {
+                if let Some(os) = battery::os_status() {
                     kv(ui, "charge", format!("{}%", os.percent));
                     kv(ui, "AC", os.ac_online.to_string());
                     kv(ui, "charging", os.charging.to_string());
-                });
-            }
+                    kv(ui, "remaining runtime", format_reading(os.remaining_seconds, "s"));
+                } else {
+                    ui.label("Windows battery status unavailable.");
+                }
+                if ui.add_enabled(self.battery_query.is_none(), egui::Button::new("Read battery details")).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(battery::pack_readings());
+                        ctx.request_repaint();
+                    });
+                    self.battery_query = Some(rx);
+                    self.battery_details = None;
+                }
+                if self.battery_query.is_some() {
+                    ui.label("Reading Windows battery details…");
+                }
+                match &self.battery_details {
+                    Some(Ok(packs)) if packs.is_empty() => {
+                        ui.label("No active battery reported by Windows WMI.");
+                    }
+                    Some(Ok(packs)) => {
+                        ui.small("Snapshot from the last read");
+                        for (index, pack) in packs.iter().enumerate() {
+                            ui.label(format!("Battery {}", index + 1));
+                            for (label, value, unit) in pack.fields() {
+                                kv(ui, label, format_reading(value, unit));
+                            }
+                        }
+                    }
+                    Some(Err(error)) => { ui.label(error.to_string()); }
+                    None => {}
+                }
+            });
             if let Some(s) = self.status.as_ref().filter(|s| s.has_reading("charge ceiling")) {
                 section(ui, "EC view", |ui| {
                     kv(
@@ -1325,6 +1407,19 @@ impl App {
 
     fn tab_input(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Ok(Some(enabled)) = self.webcam {
+                section(ui, "Webcam", |ui| {
+                    kv(ui, "Firmware camera switch", if enabled { "On" } else { "Off" });
+                    let label = if enabled { "Turn webcam off" } else { "Turn webcam on" };
+                    if ui.button(label).clicked() {
+                        let report = self.hw.set_webcam(!enabled);
+                        self.report(report);
+                        self.webcam = self.hw.webcam_state();
+                    }
+                });
+            } else if let Err(error) = &self.webcam {
+                ui.small(format!("Webcam status unavailable: {error}"));
+            }
             section(ui, "Keyboard backlight", |ui| {
                 if !self.has_reading("keyboard backlight") {
                     ui.label("Unavailable on this hardware connection.");
@@ -1358,6 +1453,7 @@ impl App {
 
     fn tab_gpu(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.nvidia_telemetry(ui);
             match self.hw.gpu_state() {
                 Ok(st) => {
                     section(ui, "Display path", |ui| {
@@ -1408,6 +1504,52 @@ impl App {
                         format!("GPU state unavailable: {e}"),
                     );
                 }
+            }
+        });
+    }
+
+    fn nvidia_telemetry(&mut self, ui: &mut egui::Ui) {
+        if let Some(query) = &self.nvidia_query {
+            match query.try_recv() {
+                Ok(result) => {
+                    self.nvidia_details = Some(result);
+                    self.nvidia_query = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.nvidia_details = Some(Err(Error::Other("NVIDIA driver query stopped".into())));
+                    self.nvidia_query = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        section(ui, "NVIDIA telemetry", |ui| {
+            if ui.add_enabled(self.nvidia_query.is_none(), egui::Button::new("Read clocks and utilization")).clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(msi_hw::nvidia::sample());
+                    ctx.request_repaint();
+                });
+                self.nvidia_query = Some(rx);
+                self.nvidia_details = None;
+            }
+            if self.nvidia_query.is_some() {
+                ui.label("Reading the NVIDIA driver…");
+            }
+            match &self.nvidia_details {
+                Some(Ok(readings)) if readings.is_empty() => {
+                    ui.label("No NVIDIA GPU reported by NVAPI.");
+                }
+                Some(Ok(readings)) => {
+                    for reading in readings {
+                        ui.label(&reading.name);
+                        kv(ui, "core clock", format_reading(reading.core_mhz, "MHz"));
+                        kv(ui, "memory clock", format_reading(reading.memory_mhz, "MHz"));
+                        kv(ui, "utilization", format_reading(reading.utilization_percent.map(u32::from), "%"));
+                    }
+                }
+                Some(Err(error)) => { ui.label(error.to_string()); }
+                None => {}
             }
         });
     }

@@ -13,8 +13,88 @@ fn bus() -> MockBus {
 }
 
 #[test]
-fn profile_codes_match_the_traced_enum() {
-    // Shift.ShiftType: Comfort 0, Green 1, ECO 2, User 3, Sport 4, PowerSurge 5, Manual 6
+fn saved_msi_fan_baseline_restores_only_fitted_channels_before_auto() {
+    let mut bus = bus();
+    let mut ec_response = vec![0; 29];
+    ec_response[1..7].copy_from_slice(b"TESTEC");
+    bus.blocks.insert((regs::Method::GetEc as u8, 0), ec_response);
+    bus.write_ec(regs::ec::FAN_CURVE_ENABLE, 0x94).unwrap();
+    bus.write_ec(regs::ec::COOLER_BOOST, 0x85).unwrap();
+    bus.log.clear();
+    let mut hw = msi_hw::Hardware::new(bus, Mode::DryRun);
+    let saved = msi_hw::scenario::SavedFanBaseline::parse("TESTEC", "11;25;40;60;70;100;0;0;0;0;0;0").unwrap();
+    let preview = hw.restore_msi_fan_baseline(&saved, 1).unwrap();
+    assert_eq!(preview.actions.len(), 3);
+    assert!(hw.bus_mut().ec_writes().is_empty());
+
+    hw.set_mode(Mode::Apply);
+    assert!(hw.restore_msi_fan_baseline(&saved, 2).is_err());
+    assert!(hw.bus_mut().ec_writes().is_empty());
+    let report = hw.restore_msi_fan_baseline(&saved, 1).unwrap();
+    assert_eq!(report.verified, Some(true));
+    assert!(matches!(report.actions[1], msi_hw::gate::Action::SetFan { index: 1, .. }));
+    assert_eq!(hw.bus_mut().ec_writes(), vec![(regs::ec::COOLER_BOOST, 5), (regs::ec::FAN_CURVE_ENABLE, 0x14)]);
+    assert_eq!(hw.bus_mut().fan_writes().len(), 1);
+    assert_eq!(&hw.bus_mut().fan_writes()[0].1[1..7], &[11, 25, 40, 60, 70, 100]);
+    let log = &hw.bus_mut().log;
+    let mode_write = log.iter().position(|(method, param, _)| {
+        *method == regs::Method::SetData as u8 && *param == regs::ec::FAN_CURVE_ENABLE
+    }).unwrap();
+    assert_eq!((log[mode_write - 1].0, log[mode_write - 1].1), (regs::Method::GetAp as u8, 1));
+    assert_eq!(log[mode_write - 2].0, regs::Method::SetFan as u8);
+
+    let wrong = msi_hw::scenario::SavedFanBaseline::parse("OTHER", "11;25;40;60;70;100;11;25;40;60;70;100").unwrap();
+    assert!(hw.restore_msi_fan_baseline(&wrong, 1).is_err());
+    assert_eq!(hw.bus_mut().fan_writes().len(), 1);
+}
+#[test]
+fn webcam_uses_the_msi_support_bit_and_preserves_other_device_bits() {
+    let mut bus = bus();
+    let field = (regs::Method::GetDevice as u8, 1);
+    bus.blocks.insert(field, vec![0xA1, 0x02, 0, 0, 0, 0]);
+    let mut hw = msi_hw::Hardware::new(bus, Mode::DryRun);
+    assert_eq!(hw.webcam_state().unwrap(), Some(false));
+    assert!(!hw.set_webcam(true).unwrap().applied);
+    assert!(hw.bus_mut().ec_writes().is_empty());
+
+    hw.set_mode(Mode::Apply);
+    assert_eq!(hw.set_webcam(true).unwrap().verified, Some(true));
+    assert_eq!(hw.bus_mut().ec_writes(), vec![(regs::ec::WEBCAM, 0xA3)]);
+    assert_eq!(hw.set_webcam(false).unwrap().verified, Some(true));
+    assert_eq!(hw.bus_mut().ec_writes()[1], (regs::ec::WEBCAM, 0xA1));
+    hw.bus_mut().blocks.get_mut(&field).unwrap()[1] = 0;
+    assert_eq!(hw.webcam_state().unwrap(), None);
+    assert!(hw.set_webcam(true).is_err());
+    assert_eq!(hw.bus_mut().ec_writes().len(), 2);
+}
+
+#[test]
+fn msi_battery_modes_preserve_the_existing_high_bit() {
+    use battery::ChargePreset;
+
+    for (preset, percent) in [
+        (ChargePreset::Mobility, 100),
+        (ChargePreset::Balanced, 80),
+        (ChargePreset::Battery, 60),
+    ] {
+        for high_bit in [0, 0x80] {
+            let mut bus = bus();
+            bus.ec.insert(regs::ec::CHARGE_LIMIT, high_bit | 70);
+            let mut hw = msi_hw::Hardware::new(bus, Mode::DryRun);
+            let preview = hw.set_charge_preset(preset).unwrap();
+            assert!(!preview.applied);
+            assert_eq!(hw.bus_mut().ec[&regs::ec::CHARGE_LIMIT], high_bit | 70);
+
+            hw.set_mode(Mode::Apply);
+            let applied = hw.set_charge_preset(preset).unwrap();
+            assert_eq!(applied.verified, Some(true));
+            assert_eq!(hw.bus_mut().ec[&regs::ec::CHARGE_LIMIT], high_bit | percent);
+        }
+    }
+}
+
+#[test]
+fn profile_codes_match_the_traced_ec_encoding() {
     assert_eq!(profile::Profile::Comfort.code(), 0);
     assert_eq!(profile::Profile::Green.code(), 1);
     assert_eq!(profile::Profile::Eco.code(), 2);
@@ -22,6 +102,14 @@ fn profile_codes_match_the_traced_enum() {
     assert_eq!(profile::Profile::Sport.code(), 4);
     assert_eq!(profile::Profile::PowerSurge.code(), 5);
     assert_eq!(profile::Profile::Manual.code(), 6);
+}
+
+#[test]
+fn msi_scenario_shift_ordinals_translate_to_ec_codes() {
+    for (ordinal, byte) in [0xC4, 0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6].into_iter().enumerate() {
+        assert_eq!(profile::Profile::from_msi_shift_type(ordinal as u32).unwrap().to_ec(), byte);
+    }
+    assert!(profile::Profile::from_msi_shift_type(u32::MAX).is_none());
 }
 
 #[test]

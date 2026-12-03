@@ -110,7 +110,7 @@ impl MockBus {
         }
         // Get_Device(1): [0] bit1 webcam, bit6 VGA type; [1] bit2 QC3; [2] bit3 backlight.
         bus.blocks
-            .insert((Method::GetDevice as u8, 1), vec![0x40, 0x40, 0x00, 0, 0, 0]);
+            .insert((Method::GetDevice as u8, 1), vec![0x40, 0x42, 0x00, 0, 0, 0]);
         // Get_Temperature(0): [0] CPU °C, [1] GPU °C, [2] unused.
         bus.blocks
             .insert((Method::GetTemperature as u8, 0), vec![65, 58, 0]);
@@ -172,6 +172,7 @@ impl EcBus for MockBus {
                         ec::SETTINGS_BLOCK_2 => Some((Method::GetAp, 0, 1)),
                         ec::FAN_CURVE_ENABLE => Some((Method::GetAp, 1, 0)),
                         ec::COOLER_BOOST => Some((Method::GetThermal, 3, 0)),
+                        ec::WEBCAM => Some((Method::GetDevice, 1, 0)),
                         _ => None,
                     };
                     if let Some((method, index, offset)) = mirror {

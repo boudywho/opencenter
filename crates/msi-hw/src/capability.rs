@@ -21,7 +21,7 @@ pub struct Model {
     pub product_name: String,
     /// Fan count from the supplied model table or an audited built-in entry.
     pub fan_count: Option<u8>,
-    /// `true` when the model appears in `WhisperModeList.txt`.
+    /// `true` when the MSI Center 2.0 broker's board or product match succeeds.
     pub whisper_mode: bool,
 }
 
@@ -118,15 +118,27 @@ pub fn parse_whisper_list(text: &str) -> Vec<String> {
 /// Build the model record used for gating.
 pub fn detect(fan_table: &crate::fan::FanTable, whisper_list: &[String]) -> Model {
     let product_name = read_product_name();
+    let board = read_bios_value("BaseBoardProduct");
     let fan_count = model_fan_count(&product_name, fan_table);
-    let whisper_mode = whisper_list
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case(&product_name));
+    let whisper_mode = whisper_list_matches(&board, &product_name, whisper_list);
     Model {
         product_name,
         fan_count,
         whisper_mode,
     }
+}
+
+// OmApSvcBroker.CS/WhisperMode.cs:372–399, the MSI Center 2.0 path.
+// Require a real identifier before matching: an empty string would match every entry.
+fn whisper_list_matches(board: &str, product: &str, list: &[String]) -> bool {
+    let board = board.replace("MS-", "");
+    if board == "1571" {
+        return false;
+    }
+    let matches = [board.trim(), product.trim()].into_iter().any(|id| {
+        !id.is_empty() && list.iter().any(|entry| entry.contains(id))
+    });
+    matches
 }
 
 fn model_fan_count(product_name: &str, table: &crate::fan::FanTable) -> Option<u8> {
@@ -148,6 +160,16 @@ mod tests {
         assert_eq!(model_fan_count("GF63 Thin 11UC", &empty), None);
         let local = FanTable::parse("GF63 Thin 11UCX:2");
         assert_eq!(model_fan_count("GF63 Thin 11UCX", &local), Some(2));
+    }
+
+    #[test]
+    fn whisper_matching_uses_msi_board_and_product_rules() {
+        let list = parse_whisper_list("1781-variant,Stealth GS66 12UG,1571");
+        assert!(whisper_list_matches("MS-1781", "", &list));
+        assert!(whisper_list_matches("MS-9999", "Stealth GS66", &list));
+        assert!(!whisper_list_matches("MS-1571", "Stealth GS66", &list));
+        assert!(!whisper_list_matches("", "stealth gs66", &list));
+        assert!(!whisper_list_matches("", "", &list));
     }
 }
 
