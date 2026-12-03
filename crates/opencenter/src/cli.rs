@@ -147,9 +147,18 @@ fn scenario_cmd(argv: &[String], demo: bool, mode: Mode) -> Result<ExitCode, Str
     if demo {
         return Err("scenario uses the local MSI Center registry and does not support --demo".into());
     }
+    if matches!(argv, [name] if name == "live") {
+        let mut hw = open_scenario_hardware(Mode::DryRun)?;
+        let live = scenario::live_state(hw.bus_mut()).map_err(|error| error.to_string())?;
+        println!("Shift: {} (EC 0xD2 = 0x{:02X})", live.shift.profile.map_or("unknown", |p| p.name()), live.shift.raw);
+        println!("Keyboard: 0x{:02X} (EC 0xD3)", live.keyboard_raw);
+        println!("Fan mode: 0x{:02X} (EC 0xD4); bit 4: {}; custom curve: {}",
+            live.fan_mode_raw, live.fan_mode_raw & 0x10 != 0, live.fan_mode_raw & 0x80 != 0);
+        return Ok(ExitCode::SUCCESS);
+    }
     if let [name] = argv {
         let preset = Preset::parse(name)
-            .ok_or("scenario [extreme-performance|balanced] [--apply]")?;
+            .ok_or("scenario [live|extreme-performance|balanced|silent|customize] [--apply]")?;
         let plan = ScenarioPlan::installed(preset).map_err(|error| error.to_string())?;
         let mut hw = open_scenario_hardware(mode)?;
         let report = plan.execute(&mut hw).map_err(|error| error.to_string())?;
@@ -160,7 +169,7 @@ fn scenario_cmd(argv: &[String], demo: bool, mode: Mode) -> Result<ExitCode, Str
         return Ok(ExitCode::SUCCESS);
     }
     if !argv.is_empty() {
-        return Err("scenario [extreme-performance|balanced] [--apply]".into());
+        return Err("scenario [live|extreme-performance|balanced|silent|customize] [--apply]".into());
     }
     let rows = scenario::installed().map_err(|error| error.to_string())?;
     if rows.is_empty() {
@@ -886,7 +895,8 @@ commands:
   model [--fan-table FILE] [--whisper-list FILE]  model and interface diagnostics
   profile <name>               comfort|green|eco|user|sport|powersurge|manual
   scenario                     inspect saved MSI Center 2.0 User Scenario settings
-  scenario extreme-performance|balanced [--apply]   use saved settings (GF63 Thin 11UCX)
+  scenario live                read the EC Shift, keyboard and fan-mode bytes
+  scenario extreme-performance|balanced|silent|customize [--apply]   use saved settings (GF63 Thin 11UCX)
   fan cooler-boost <on|off>    EC 0x98 bit 7
   fan curve <idx> p1..p6       fan curve, idx 1 = CPU, 2 = GPU
   fan auto                     restore the EC's own curve (EC 0xD4 bit 7)

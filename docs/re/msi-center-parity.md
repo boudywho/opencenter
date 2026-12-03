@@ -71,14 +71,16 @@ not the boundary of this parity effort.
   code. The normal first-run Balanced selection uses ordinal 2 (EC Green), not
   Comfort. `opencenter-cli scenario` inspects existing settings without applying
   them. Its Windows-mode prediction covers the common `setScenario` path.
-- OpenCenter can now apply settings saved for Extreme Performance or Balanced on
+- OpenCenter can now apply settings saved for Extreme Performance, Balanced, Silent, or User/Customize on
   a GF63 Thin 11UCX through modern WMI and the Windows 11 power APIs. It requires
   MSI's saved non-TDP marker and a supported starting configuration. It applies
-  saved Shift, Auto or Cooler Boost, and the AC/DC preferences, in that order.
-  Intelligent=1 uses Balanced AC / Efficiency DC. The operation changes live
+  saved Shift, Auto, Advanced (`User_Fan`) or Cooler Boost, and any AC/DC preferences, in that order.
+  The non-TDP Silent transition changes `0xD4` bit 4 before Shift and preserves
+  the other bits. Silent leaves Windows power preferences alone unless
+  Intelligent=1, which uses Balanced AC / Efficiency DC. The operation changes live
   settings while MSI Center retains its own saved selection; its background
   service may subsequently reapply that selection. Resume, Smart Auto triggers,
-  and transitions into or out of Silent and Super Battery are separate work.
+  and transitions into or out of Super Battery are separate work.
 - `UserScenario.cs:747–986,3438–3465,3624–3715`: Auto disables Cooler Boost,
   reloads the captured `Default_Fan` duties, then clears the custom-curve bit.
   Advanced, High and Menu use separate global curves; the per-scenario value is

@@ -334,43 +334,56 @@ impl<B: EcBus + 'static> Hardware<B> {
         let blocks = self.prepare_msi_fan_baseline(baseline, fan_count)?;
         let boost = fan::read_cooler_boost(&mut self.bus)?.raw & !0x80;
         self.bus.read_block(regs::Method::GetAp, 1, 3)?;
-        self.write_msi_fan_baseline(baseline, blocks, boost)
+        self.write_msi_fan_curves(baseline, blocks, boost, false, None)
     }
 
-    fn write_msi_fan_baseline(
+    fn write_msi_fan_curves(
         &mut self,
         baseline: &scenario::SavedFanBaseline,
         blocks: Vec<(u8, [u8; 8])>,
         boost: u8,
+        advanced: bool,
+        preview_silent: Option<bool>,
     ) -> Result<WriteReport> {
         let fan_count = blocks.len();
         let channels = &baseline.curves[..fan_count];
         let (_, actions, _) = self.gated(|bus| {
             // MSI's Auto restores the captured duties and then clears custom mode.
             // Keep the live mode intact during the block writes.
-            bus.write_ec(regs::ec::COOLER_BOOST, boost)?;
+            if !advanced {
+                bus.write_ec(regs::ec::COOLER_BOOST, boost)?;
+            }
             for (index, block) in blocks {
                 bus.call(regs::Method::SetFan, index, &block)?;
             }
-            let curve_mode = bus.read_block(regs::Method::GetAp, 1, 3)?[0];
-            bus.write_ec(regs::ec::FAN_CURVE_ENABLE, curve_mode & !0x80)
+            let mut curve_mode = bus.read_block(regs::Method::GetAp, 1, 3)?[0];
+            if let Some(silent) = preview_silent {
+                curve_mode = scenario::with_silent_flag(curve_mode, silent);
+            }
+            bus.write_ec(regs::ec::FAN_CURVE_ENABLE, (curve_mode & !0x80) | (u8::from(advanced) << 7))?;
+            if advanced {
+                let live_boost = bus.read_block(regs::Method::GetThermal, 3, 7)?[0];
+                bus.write_ec(regs::ec::COOLER_BOOST, fan::cooler_boost_byte(live_boost, false))?;
+            }
+            Ok(())
         })?;
         let verified = self.mode.is_apply().then(|| {
             let mut matches = !fan::read_cooler_boost(&mut self.bus)?.enabled
-                && !fan::custom_curve_active(&mut self.bus)?;
+                && fan::custom_curve_active(&mut self.bus)? == advanced;
             for (slot, points) in channels.iter().enumerate() {
                 matches &= fan::read_fan(&mut self.bus, slot as u8 + 1)?.points() == *points;
             }
             Ok::<_, Error>(matches)
-        }).transpose().map_err(|error| Error::Other(format!("MSI fan restore was sent, but read-back failed: {error}")))?;
+        }).transpose().map_err(|error| Error::Other(format!("MSI fan settings were sent, but read-back failed: {error}")))?;
+        let cooling = if advanced { "saved user curves and Advanced" } else { "saved baseline and Auto" };
         Ok(WriteReport {
             applied: self.mode.is_apply(),
             actions,
             verified,
             detail: if self.mode.is_apply() {
-                format!("requested MSI baseline and Auto for {fan_count} fan(s)")
+                format!("requested MSI {cooling} for {fan_count} fan(s)")
             } else {
-                format!("would restore the MSI baseline and select Auto for {fan_count} fan(s)")
+                format!("would request MSI {cooling} for {fan_count} fan(s)")
             },
         })
     }

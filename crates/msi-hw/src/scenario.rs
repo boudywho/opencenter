@@ -4,18 +4,29 @@
 
 use crate::{
     profile::{self, Profile},
-    regs::Method,
+    regs::{ec, Method},
     windows_power::{self, PowerMode, Supply},
     Abi, EcBus, Error, Hardware, Result, WriteReport,
 };
+
+const SILENT_FAN_FLAG: u8 = 0x10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     ExtremePerformance,
     Balanced,
+    Silent,
+    Customize,
 }
 
 impl Preset {
+    pub const ALL: [Self; 4] = [
+        Self::ExtremePerformance,
+        Self::Balanced,
+        Self::Silent,
+        Self::Customize,
+    ];
+
     pub fn supported_model(product_name: &str) -> bool {
         product_name.eq_ignore_ascii_case("GF63 Thin 11UCX")
     }
@@ -24,6 +35,8 @@ impl Preset {
         match name {
             "extreme-performance" => Some(Self::ExtremePerformance),
             "balanced" => Some(Self::Balanced),
+            "silent" => Some(Self::Silent),
+            "customize" | "user" => Some(Self::Customize),
             _ => None,
         }
     }
@@ -32,6 +45,8 @@ impl Preset {
         match self {
             Self::ExtremePerformance => 1,
             Self::Balanced => 2,
+            Self::Silent => 3,
+            Self::Customize => 5,
         }
     }
 
@@ -43,6 +58,7 @@ impl Preset {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 enum ScenarioFan {
     Auto(SavedFanBaseline),
+    Advanced(SavedFanBaseline),
     CoolerBoost,
 }
 
@@ -51,7 +67,7 @@ pub struct ScenarioPlan {
     preset: Preset,
     shift: Profile,
     fan: ScenarioFan,
-    power: (PowerMode, PowerMode),
+    power: Option<(PowerMode, PowerMode)>,
 }
 
 impl ScenarioPlan {
@@ -66,7 +82,7 @@ impl ScenarioPlan {
                 preset,
                 &model,
                 win::read_dword_checked,
-                installed_fan_baseline,
+                installed_fan_curves,
             )
         }
         #[cfg(not(windows))]
@@ -81,15 +97,15 @@ impl ScenarioPlan {
         preset: Preset,
         model: &str,
         mut read: impl FnMut(&str, &str) -> Result<Option<u32>>,
-        baseline: impl FnOnce() -> Result<SavedFanBaseline>,
+        curves: impl FnOnce(&str) -> Result<SavedFanBaseline>,
     ) -> Result<Self> {
         if !Preset::supported_model(model) {
             return Err(Error::Unsupported(
                 "saved scenario apply is currently implemented for GF63 Thin 11UCX",
             ));
         }
-        if !matches!(read("User Scenario", "Mode")?, Some(1 | 2)) {
-            return Err(Error::Unsupported("MSI Center must have Extreme Performance or Balanced saved as its current scenario"));
+        if !matches!(read("User Scenario", "Mode")?, Some(1 | 2 | 3 | 5)) {
+            return Err(Error::Unsupported("MSI Center must have Extreme Performance, Balanced, Silent or User / Customize saved as its current scenario"));
         }
         let intelligent = match read("User Scenario", "Intelligent")? {
             Some(value @ (0 | 1)) => value,
@@ -114,17 +130,16 @@ impl ScenarioPlan {
                 "the MSI scenario has a missing or unsupported Shift setting",
             ))?;
         let fan = match read(&key, "Fan")? {
-            Some(0) => ScenarioFan::Auto(baseline()?),
+            Some(0) => ScenarioFan::Auto(curves("Default_Fan")?),
+            Some(1) => ScenarioFan::Advanced(curves("User_Fan")?),
             Some(2) => ScenarioFan::CoolerBoost,
             _ => {
                 return Err(Error::Unsupported(
-                    "the MSI scenario must have Auto or Cooler Boost saved",
+                    "the MSI scenario must have Auto, Advanced or Cooler Boost saved",
                 ))
             }
         };
-        let power = windows_modes(if intelligent == 1 { 5 } else { preset.index() }).ok_or(
-            Error::Unsupported("no Windows power modes for this scenario"),
-        )?;
+        let power = windows_modes(if intelligent == 1 { 5 } else { preset.index() });
         Ok(Self {
             preset,
             shift,
@@ -151,29 +166,30 @@ impl ScenarioPlan {
             ));
         }
         let bus = hardware.bus_mut();
-        let shift = profile::ShiftState::parse(bus.read_block(Method::GetAp, 0, 6)?[2]);
-        let cooling_flags = bus.read_block(Method::GetAp, 1, 3)?[0];
+        let live = live_state(bus)?;
+        let shift = live.shift;
+        let cooling_flags = live.fan_mode_raw;
         if !shift.capable || shift.profile.is_none() {
             return Err(Error::Unsupported(
                 "firmware does not report a recognized Shift state",
             ));
         }
-        if cooling_flags & 0x10 != 0
-            || matches!(shift.profile, Some(Profile::Eco | Profile::Manual))
-        {
+        if matches!(shift.profile, Some(Profile::Eco | Profile::Manual)) {
             return Err(Error::Unsupported(
-                "live firmware may still be in Silent, Super Battery or Manual",
+                "live firmware may still be in Super Battery or Manual",
             ));
         }
         let boost = bus.read_block(Method::GetThermal, 3, 7)?[0];
         let baseline = match &self.fan {
-            ScenarioFan::Auto(baseline) => {
+            ScenarioFan::Auto(baseline) | ScenarioFan::Advanced(baseline) => {
                 Some((baseline, hardware.prepare_msi_fan_baseline(baseline, 1)?))
             }
             ScenarioFan::CoolerBoost => None,
         };
-        let supplies = [(Supply::Ac, self.power.0), (Supply::Battery, self.power.1)];
-        for (supply, _) in supplies {
+        let supplies = self
+            .power
+            .map(|(ac, dc)| [(Supply::Ac, ac), (Supply::Battery, dc)]);
+        for (supply, _) in supplies.into_iter().flatten() {
             read_power(supply).map_err(|error| {
                 Error::Other(format!(
                     "{} Windows power preflight: {error}",
@@ -191,15 +207,47 @@ impl ScenarioPlan {
             ))),
             Err(error) => Err(Error::Other(format!("{stage}: {error}"))),
         };
-        let mut actions = check(
-            "Shift stage; Windows power and fan stages have not run",
-            hardware.write_profile(self.shift),
-        )?
-        .actions;
-        let cooling = match baseline {
-            Some((baseline, blocks)) => {
-                hardware.write_msi_fan_baseline(baseline, blocks, boost & !0x80)
+        let silent = self.preset == Preset::Silent;
+        let mut actions = Vec::new();
+        if (cooling_flags & SILENT_FAN_FLAG != 0) != silent {
+            let (_, flag_actions, _) = hardware
+                .gated(|bus| {
+                    let current = bus.read_block(Method::GetAp, 1, 3)?[0];
+                    let desired = with_silent_flag(current, silent);
+                    if desired != current {
+                        bus.write_ec(ec::FAN_CURVE_ENABLE, desired)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|error| {
+                    Error::Other(format!("Silent transition before Shift: {error}"))
+                })?;
+            actions.extend(flag_actions);
+            if applying {
+                verify_silent(hardware.bus_mut(), silent).map_err(|error| Error::Other(format!(
+                    "Silent transition was sent; Shift, cooling and Windows power stages have not run: {error}"
+                )))?;
             }
+        }
+        actions.extend(
+            check(
+                if applying && !actions.is_empty() {
+                    "Silent flag change verified; Shift stage failed; Windows power and fan stages have not run"
+                } else {
+                    "Shift stage; Windows power and fan stages have not run"
+                },
+                hardware.write_profile(self.shift),
+            )?
+            .actions,
+        );
+        let cooling = match baseline {
+            Some((baseline, blocks)) => hardware.write_msi_fan_curves(
+                baseline,
+                blocks,
+                boost & !0x80,
+                matches!(&self.fan, ScenarioFan::Advanced(_)),
+                (!applying).then_some(silent),
+            ),
             None => hardware.write_cooler_boost(boost, true),
         };
         actions.extend(
@@ -210,7 +258,12 @@ impl ScenarioPlan {
             .actions,
         );
         if applying {
-            for (supply, power) in supplies {
+            verify_silent(hardware.bus_mut(), silent).map_err(|error| {
+                Error::Other(format!(
+                    "Shift and cooling stages ran; Windows power stage has not run: {error}"
+                ))
+            })?;
+            for (supply, power) in supplies.into_iter().flatten() {
                 let earlier_power = match supply {
                     Supply::Ac => "; on-battery stage has not run",
                     Supply::Battery => "; plugged-in preference verified",
@@ -220,23 +273,74 @@ impl ScenarioPlan {
                 )))?;
             }
         }
+        let power_detail = self.power.map_or_else(
+            || "Windows power preferences unchanged".to_owned(),
+            |(ac, dc)| {
+                format!(
+                    "Windows plugged in: {}, on battery: {}",
+                    ac.label(),
+                    dc.label()
+                )
+            },
+        );
         Ok(WriteReport {
             applied: applying,
             actions,
             verified: applying.then_some(true),
             detail: format!(
-                "{} preset settings: Shift {}, {}; Windows plugged in: {}, on battery: {}",
+                "{} preset settings: Shift {}, {}; {power_detail}",
                 self.preset.label(),
                 self.shift.name(),
                 match &self.fan {
                     ScenarioFan::Auto(_) => "Auto (MSI saved baseline)",
+                    ScenarioFan::Advanced(_) => "Advanced (MSI saved user curve)",
                     ScenarioFan::CoolerBoost => "Cooler Boost",
-                },
-                self.power.0.label(),
-                self.power.1.label()
+                }
             ),
         })
     }
+}
+
+fn verify_silent(bus: &mut impl EcBus, silent: bool) -> Result<()> {
+    let active = bus.read_block(Method::GetAp, 1, 3)?[0] & SILENT_FAN_FLAG != 0;
+    if active != silent {
+        return Err(Error::Other(
+            "Silent firmware flag did not match on read-back".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn with_silent_flag(value: u8, silent: bool) -> u8 {
+    if silent {
+        value | SILENT_FAN_FLAG
+    } else {
+        value & !SILENT_FAN_FLAG
+    }
+}
+
+/// Firmware values used to compare scenario transitions without changing them.
+/// These fields do not by themselves identify the vendor's selected scenario.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveState {
+    pub shift: profile::ShiftState,
+    pub keyboard_raw: u8,
+    pub fan_mode_raw: u8,
+}
+
+pub fn live_state(bus: &mut impl EcBus) -> Result<LiveState> {
+    if bus.abi() < Abi::V2 {
+        return Err(Error::Unsupported(
+            "live MSI scenario diagnostics require modern ACPI WMI",
+        ));
+    }
+    let settings = bus.read_block(Method::GetAp, 0, 6)?;
+    let fan_mode_raw = bus.read_block(Method::GetAp, 1, 3)?[0];
+    Ok(LiveState {
+        shift: profile::ShiftState::parse(settings[2]),
+        keyboard_raw: settings[3],
+        fan_mode_raw,
+    })
 }
 
 const NAMES: [&str; 6] = [
@@ -302,10 +406,14 @@ impl SavedFanBaseline {
 }
 
 pub fn installed_fan_baseline() -> Result<SavedFanBaseline> {
+    installed_fan_curves("Default_Fan")
+}
+
+fn installed_fan_curves(registry_value: &str) -> Result<SavedFanBaseline> {
     #[cfg(windows)]
     {
         let version = win::read_fan_string("ECversion")?;
-        let values = win::read_fan_string("Default_Fan")?;
+        let values = win::read_fan_string(registry_value)?;
         // Check_Fan can record a new ECversion even after a failed capture.
         if win::read_fan_string_optional("error")?.as_deref() == Some("FAN") {
             return Err(crate::Error::Unsupported(
@@ -320,7 +428,10 @@ pub fn installed_fan_baseline() -> Result<SavedFanBaseline> {
         SavedFanBaseline::parse(&version, &values)
     }
     #[cfg(not(windows))]
-    Err(crate::Error::NotWindows)
+    {
+        let _ = registry_value;
+        Err(crate::Error::NotWindows)
+    }
 }
 
 /// A read-only view of the stock 2.0 registry branch. Defined scenario indices
@@ -486,6 +597,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_scenario_reads_vendor_mirrors_without_writing() {
+        use crate::transport::MockBus;
+        let mut bus = MockBus::new(Abi::V3);
+        bus.blocks
+            .insert((Method::GetAp as u8, 0), vec![0, 0, 0xC1, 0x82, 0, 0]);
+        bus.blocks
+            .insert((Method::GetAp as u8, 1), vec![0x90, 0, 0]);
+        let live = live_state(&mut bus).unwrap();
+        assert_eq!(live.shift.profile, Some(Profile::Green));
+        assert_eq!(live.keyboard_raw, 0x82);
+        assert_eq!(live.fan_mode_raw, 0x90);
+        assert_eq!(
+            bus.log
+                .iter()
+                .map(|(method, param, _)| (*method, *param))
+                .collect::<Vec<_>>(),
+            [(Method::GetAp as u8, 0), (Method::GetAp as u8, 1)]
+        );
+    }
+
+    #[test]
+    fn silent_sets_only_its_flag_before_shift_and_leaves_windows_power_alone() {
+        use crate::{regs::ec, transport::MockBus, Mode};
+        let baseline =
+            |_: &str| SavedFanBaseline::parse("TESTEC", "11;25;40;60;70;100;0;0;0;0;0;0");
+        let saved = |preset| {
+            ScenarioPlan::resolve(
+                preset,
+                "GF63 Thin 11UCX",
+                |key, name| {
+                    Ok(match (key, name) {
+                        ("User Scenario", "Mode")
+                        | ("2_Scenario" | "3_Scenario", "Performance") => Some(2),
+                        ("User Scenario", "Intelligent") | ("2_Scenario" | "3_Scenario", "Fan") => {
+                            Some(0)
+                        }
+                        ("4_Scenario", "Performance") => Some(3),
+                        _ => None,
+                    })
+                },
+                baseline,
+            )
+            .unwrap()
+        };
+        let mut bus = MockBus::new(Abi::V3);
+        let mut firmware = vec![0; 29];
+        firmware[1..7].copy_from_slice(b"TESTEC");
+        bus.blocks.insert((Method::GetEc as u8, 0), firmware);
+        bus.write_ec(ec::FAN_CURVE_ENABLE, 0x86).unwrap();
+        bus.log.clear();
+        let mut hardware = Hardware::new(bus, Mode::DryRun);
+        let silent = saved(Preset::Silent);
+        let run_silent = |hw: &mut Hardware<MockBus>| {
+            silent.execute_with(
+                hw,
+                |_| panic!("Silent preflight queried Windows preferences"),
+                |_, _| panic!("Silent changed Windows preferences"),
+            )
+        };
+        let preview = run_silent(&mut hardware).unwrap();
+        assert!(preview.verified.is_none());
+        assert!(matches!(
+            preview.actions.last(),
+            Some(crate::gate::Action::WriteEc {
+                offset: ec::FAN_CURVE_ENABLE,
+                value: 0x16,
+                ..
+            })
+        ));
+        assert!(hardware.bus_mut().ec_writes().is_empty());
+        hardware.set_mode(Mode::Apply);
+        assert_eq!(run_silent(&mut hardware).unwrap().verified, Some(true));
+        let writes = hardware.bus_mut().ec_writes();
+        assert_eq!(writes[0], (ec::FAN_CURVE_ENABLE, 0x96));
+        assert_eq!(writes[1], (ec::SHIFT_MODE, 0xC1));
+        assert_eq!(writes.last(), Some(&(ec::FAN_CURVE_ENABLE, 0x16)));
+
+        hardware.bus_mut().log.clear();
+        assert_eq!(
+            saved(Preset::Balanced)
+                .execute_with(&mut hardware, |_| Ok(PowerMode::Balanced), |_, _| Ok(()))
+                .unwrap()
+                .verified,
+            Some(true)
+        );
+        assert_eq!(
+            hardware.bus_mut().ec_writes()[..2],
+            [(ec::FAN_CURVE_ENABLE, 0x06), (ec::SHIFT_MODE, 0xC1)]
+        );
+    }
+
+    #[test]
+    fn customize_uses_the_msi_user_curve_and_silent_honors_smart_auto_power() {
+        use crate::{transport::MockBus, Mode};
+        let resolve = |preset| {
+            ScenarioPlan::resolve(
+                preset,
+                "GF63 Thin 11UCX",
+                |key, name| {
+                    Ok(match (key, name) {
+                        ("User Scenario", "Mode" | "Intelligent") => Some(1),
+                        ("4_Scenario", "Performance") => Some(3),
+                        ("5_Scenario", "Performance" | "Fan") => Some(1),
+                        ("3_Scenario", "Performance" | "Fan") => Some(2),
+                        _ => None,
+                    })
+                },
+                |source| {
+                    assert_eq!(source, "User_Fan");
+                    SavedFanBaseline::parse("TESTEC", "11;25;40;60;70;100;0;0;0;0;0;0")
+                },
+            )
+            .unwrap()
+        };
+        let mut bus = MockBus::new(Abi::V3);
+        let mut firmware = vec![0; 29];
+        firmware[1..7].copy_from_slice(b"TESTEC");
+        bus.blocks.insert((Method::GetEc as u8, 0), firmware);
+        bus.write_ec(ec::COOLER_BOOST, 0x85).unwrap();
+        bus.log.clear();
+        let mut hardware = Hardware::new(bus, Mode::Apply);
+        for preset in [Preset::Customize, Preset::Silent] {
+            let mut power = Vec::new();
+            resolve(preset)
+                .execute_with(
+                    &mut hardware,
+                    |_| Ok(PowerMode::Performance),
+                    |supply, mode| {
+                        power.push((supply, mode));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                power,
+                [
+                    (Supply::Ac, PowerMode::Balanced),
+                    (Supply::Battery, PowerMode::Efficiency)
+                ]
+            );
+            if preset == Preset::Customize {
+                assert_eq!(
+                    hardware.bus_mut().ec_writes(),
+                    [
+                        (ec::SHIFT_MODE, 0xC0),
+                        (ec::FAN_CURVE_ENABLE, 0x80),
+                        (ec::COOLER_BOOST, 0x05)
+                    ]
+                );
+                assert_eq!(
+                    &hardware.bus_mut().fan_writes()[0].1[1..7],
+                    &[11, 25, 40, 60, 70, 100]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn saved_balanced_applies_shift_then_one_fan_then_windows_preferences() {
         use crate::windows_power::Supply;
         use crate::{
@@ -512,7 +781,7 @@ mod tests {
                     _ => None,
                 })
             },
-            || Ok(baseline),
+            |_| Ok(baseline),
         )
         .unwrap();
         hardware.set_mode(Mode::DryRun);
@@ -603,7 +872,7 @@ mod tests {
                     _ => None,
                 })
             },
-            || panic!("Cooler Boost needs no baseline"),
+            |_| panic!("Cooler Boost needs no baseline"),
         )
         .unwrap();
         let mut bus = MockBus::new(Abi::V2);
@@ -674,7 +943,7 @@ mod tests {
                 _ => panic!("a missing or manual TDP marker must stop before reading the preset"),
             })
                     },
-                    || unreachable!(),
+                    |_| unreachable!(),
                 );
             assert!(result.err().unwrap().to_string().contains("non-manual-TDP"));
         }

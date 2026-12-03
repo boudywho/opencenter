@@ -41,6 +41,13 @@
 - [x] Add a shared app entry point with CLI and User Scenario GUI controls. Keep the read-only `scenario` inspection and existing standalone controls.
 - [ ] Compare the applied settings against MSI Center on Windows, including whether the vendor service reasserts its own saved selection.
 
+### Apply saved Silent and User/Customize
+
+- [x] Reuse the GF63 non-TDP resolver. Read Silent (index 3) and User/Customize (index 5) from MSI's saved policy. Apply Auto, Advanced (`User_Fan`) or Cooler Boost. For Silent, leave the Windows preferences unchanged unless Intelligent is 1.
+- [x] Before Shift, set or clear only EC `0xD4` bit 4 based on the live mirror and target, with immediate and final read-back. Use the live flag so leaving a Silent preset applied by OpenCenter works even if MSI's saved index is older. Reject live Eco/Manual and saved Super Battery; its keyboard restoration is a different transition.
+- [x] Expose the presets in the existing GUI and CLI. Test the order, adjacent bits, dry-run, no Windows preference calls in regular Silent, and the Smart Auto override.
+- [ ] Compare Silent enter/exit and the saved Customize curve against MSI Center on Windows.
+
 ### Fan dust-check diagnostics
 
 - [x] Decode the modern firmware's fan-check result in `msi-hw/src/fan_check.rs`; expose it in Cooling and `fan check`. Distinguish a start request from an active check and omit the GPU result on single-fan models.
@@ -62,6 +69,7 @@ from an elevated console. These commands do not change a scenario:
 ```powershell
 .\opencenter-cli.exe model
 .\opencenter-cli.exe scenario
+.\opencenter-cli.exe scenario live
 .\opencenter-cli.exe status --json
 .\opencenter-cli.exe fan show
 .\opencenter-cli.exe windows-power

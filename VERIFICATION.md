@@ -68,6 +68,10 @@ done
   preferences. Repeat with Intelligent set to 1 and compare MSI Center's
   saved selection to the live settings. Observe whether its service later
   reapplies the saved selection.
+- **Silent and User/Customize:** On the same model, compare entering and
+  leaving Silent and verify the Windows preferences stay unchanged with
+  Intelligent off. Apply a saved Advanced curve in User/Customize and compare
+  the fitted fan's duty points, custom-curve flag and Cooler Boost state.
 - **Additional General Settings:** compare `fan check` before, during and
   after a check started in MSI Center. On a supported taillight board, compare
   `taillight on/off` to the actual light and check that other lighting controls

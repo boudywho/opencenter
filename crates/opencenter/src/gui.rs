@@ -1198,7 +1198,7 @@ impl App {
             if Preset::supported_model(&self.model.product_name) && self.hw.abi() >= msi_hw::Abi::V2 {
                 section(ui, "MSI Center scenarios", |ui| {
                     ui.label("Apply values saved by MSI Center 2.0. MSI Center retains its own saved selection and resume settings.");
-                    for preset in [Preset::ExtremePerformance, Preset::Balanced] {
+                    for preset in Preset::ALL {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(preset.label());
                             let preview = ui.button("Preview").clicked();
