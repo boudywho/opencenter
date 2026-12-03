@@ -31,9 +31,15 @@ pub fn install(source: &Path, mode: Mode) -> Result<String> {
 
 #[cfg(any(windows, test))]
 fn is_vendor_mapping(value: &str, target: &str) -> bool {
+    let value = value.strip_prefix(r"\??\").unwrap_or(value);
     value.eq_ignore_ascii_case(target)
-        || value.eq_ignore_ascii_case(r"%windir%\SysWOW64\msiapcfg.dll")
-        || value.eq_ignore_ascii_case(r"%SystemRoot%\SysWOW64\msiapcfg.dll")
+        || [
+            r"%windir%\SysWOW64\msiapcfg.dll",
+            r"%SystemRoot%\SysWOW64\msiapcfg.dll",
+            r"\SystemRoot\SysWOW64\msiapcfg.dll",
+        ]
+        .iter()
+        .any(|candidate| value.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(windows)]
@@ -109,17 +115,26 @@ mod win {
     pub(super) fn status() -> Result<String> {
         let target = target()?;
         let mapped = mapping()?;
-        Ok(match mapped.as_deref() {
+        let target_state = match fs::metadata(&target) {
+            Ok(metadata) if metadata.is_file() => "present".into(),
+            Ok(_) => "not a file".into(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".into(),
+            Err(error) => format!("could not check: {error}"),
+        };
+        let summary = match mapped.as_deref() {
+            Some("") => "WmiAcpi MofImagePath is set to an empty string. OpenCenter left it unchanged.",
             Some(value) if !is_vendor_mapping(value, &target.to_string_lossy()) => {
-                "A different WmiAcpi schema is configured; OpenCenter will leave it in place.".into()
+                "WmiAcpi MofImagePath does not match the known MSI path. OpenCenter left it unchanged."
             }
-            Some(_) if target.is_file() => {
-                "MSI WMI schema is configured. A working interface must still answer the hardware probe.".into()
-            }
-            Some(_) => "WmiAcpi points to the MSI schema, but msiapcfg.dll is missing.".into(),
-            None if target.is_file() => "msiapcfg.dll exists, but WmiAcpi MofImagePath is not set.".into(),
-            None => "MSI WMI schema is not configured at the vendor location.".into(),
-        })
+            Some(_) => "WmiAcpi points to the MSI schema path. The hardware probe determines whether the interface answers.",
+            None => "WmiAcpi MofImagePath is not set.",
+        };
+        let registry_value =
+            mapped.map_or_else(|| "(not set)".into(), |value| format!("{value:?}"));
+        Ok(format!(
+            "{summary}\n  MofImagePath : {registry_value}\n  MSI file     : {} ({target_state})",
+            target.display()
+        ))
     }
 
     fn payload(path: &Path) -> Result<Vec<u8>> {
@@ -162,13 +177,13 @@ mod win {
         let target = target()?;
         let target_text = target.to_string_lossy();
         let existing_mapping = mapping()?;
-        if existing_mapping
+        if let Some(value) = existing_mapping
             .as_deref()
-            .is_some_and(|value| !is_vendor_mapping(value, &target_text))
+            .filter(|value| !is_vendor_mapping(value, &target_text))
         {
-            return Err(Error::Other(
-                "Another WmiAcpi schema is configured; refusing to replace it".into(),
-            ));
+            return Err(Error::Other(format!(
+                "WmiAcpi MofImagePath is {value:?}, not the expected MSI path {target_text:?}; it was left unchanged"
+            )));
         }
         let already_present = match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_file() && !meta.is_symlink() && payload(&target)? == bytes => true,
@@ -269,6 +284,15 @@ mod tests {
         let target = r"C:\Windows\SysWOW64\msiapcfg.dll";
         assert!(is_vendor_mapping(target, target));
         assert!(is_vendor_mapping(r"%windir%\syswow64\msiapcfg.dll", target));
+        assert!(is_vendor_mapping(
+            r"\SystemRoot\SysWOW64\msiapcfg.dll",
+            target
+        ));
+        assert!(is_vendor_mapping(
+            r"\??\C:\Windows\SysWOW64\msiapcfg.dll",
+            target
+        ));
+        assert!(!is_vendor_mapping("", target));
         assert!(!is_vendor_mapping(
             r"C:\Windows\System32\acpimof.dll",
             target
