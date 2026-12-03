@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.1.3"
+readonly VERSION="1.2.0"
 readonly TARGET="x86_64-pc-windows-gnu"
 readonly PROFILE="release"
 readonly APP_NAME="opencenter"
@@ -84,7 +84,7 @@ for payload in "${SRC_EXE}" "${SRC_CLI}"; do
     /DLL Name:/ {
       imports++
       dll = tolower($3)
-      if (dll !~ /^(advapi32|api-ms-win-core-synch-l1-2-0|bcryptprimitives|d3dcompiler_47|dwmapi|gdi32|imm32|kernel32|msvcrt|ntdll|ole32|oleaut32|opengl32|shell32|shlwapi|user32|uxtheme)\.dll$/) {
+      if (dll !~ /^(advapi32|api-ms-win-core-synch-l1-2-0|bcrypt|bcryptprimitives|d3dcompiler_47|dwmapi|gdi32|imm32|kernel32|msvcrt|ntdll|ole32|oleaut32|opengl32|shell32|shlwapi|user32|uxtheme)\.dll$/) {
         print "Unexpected Windows runtime import: " dll > "/dev/stderr"
         unexpected = 1
       }

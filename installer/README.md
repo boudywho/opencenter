@@ -1,6 +1,6 @@
 # OpenCenter Windows installer
 
-`OpenCenter-1.1.3-setup.exe` installs the Rust GUI and console tool offline on
+`OpenCenter-1.2.0-setup.exe` installs the Rust GUI and console tool offline on
 native x64 Windows 10 and 11. Run setup with administrator rights. The destination
 is `%ProgramFiles%\OpenCenter`; custom destinations are no longer supported for
 the elevated application. Setup offers desktop and Start menu shortcuts.
@@ -15,7 +15,7 @@ loaded from next to the executable if present.
 ## Install, upgrade and remove
 
 ```bat
-OpenCenter-1.1.3-setup.exe /S
+OpenCenter-1.2.0-setup.exe /S
 "%ProgramFiles%\OpenCenter\uninstall.exe" /S
 ```
 
@@ -30,6 +30,45 @@ removing the legacy installation: older uninstallers recursively removed their
 chosen directory. The current uninstaller removes known OpenCenter files and
 shortcuts and leaves settings, logs, and user-supplied data in place.
 
+## MSI WMI schema on clean Windows
+
+If the MSI classes already answer, no extra setup is needed. If they are absent,
+check `opencenter-cli msi-schema` or the GUI diagnostics. Windows can have a
+working ACPI mapper but lack MSI's class descriptions.
+
+Supply `msiapcfg.dll` from the official **MSI Center 2.0.76.0 → MSI NBFoundation
+Service 2.0.2611.1101** package. Both `app/msiapcfg.dll` and
+`syswow64/msiapcfg.dll` from that package match the audited SHA-256:
+
+```text
+a16f8a5875f3dc19678885d13cea76fd645df9d7a882b9f09048891f2ed91483
+```
+
+On Linux, `bash scripts/extract-msi-schema.sh MSI-Center.zip schema-output`
+automates the extraction and validates the result. It needs Python 3 and an
+`innoextract` build that supports the package's 5.4.2.1 headers; set
+`INNOEXTRACT` to that executable if the system copy cannot open it.
+
+From an administrator Command Prompt, provision it with setup:
+
+```bat
+OpenCenter-1.2.0-setup.exe /SCHEMA="C:\path\to\msiapcfg.dll"
+```
+
+Or preview and apply the same change after installing OpenCenter:
+
+```bat
+"%ProgramFiles%\OpenCenter\opencenter-cli.exe" msi-schema install "C:\path\to\msiapcfg.dll"
+"%ProgramFiles%\OpenCenter\opencenter-cli.exe" msi-schema install "C:\path\to\msiapcfg.dll" --apply
+```
+
+Restart Windows after successful provisioning and check Hardware Diagnostics.
+OpenCenter installs only the pinned resource DLL, leaves an existing different
+schema in place, and does not install MSI services or register a kernel driver.
+The schema is system-wide and may be shared with MSI software, so uninstall does
+not remove it. See [the dependency audit](../docs/re/msi-hardware-dependencies.md)
+for the extraction chain and the distinction between schema and firmware support.
+
 ## Build and inspect on Linux
 
 Install Rust 1.88 or later, the `x86_64-pc-windows-gnu` Rust target, MinGW-w64
@@ -37,7 +76,7 @@ Install Rust 1.88 or later, the `x86_64-pc-windows-gnu` Rust target, MinGW-w64
 
 ```sh
 bash scripts/build-installer.sh
-7z l dist/OpenCenter-1.1.3-setup.exe
+7z l dist/OpenCenter-1.2.0-setup.exe
 sha256sum -c SHA256SUMS.txt
 ```
 

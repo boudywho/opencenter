@@ -23,18 +23,17 @@
 //!   no job to do here.
 //! * `MSI_Central_Service` is MSI Center's own updater/telemetry host. We do not
 //!   ship an updater, do not phone home, and have no background work to host.
-//! * The **WMI provider is not in any of those services**. `MSI_ACPI` is exposed by
-//!   the firmware: the ACPI namespace declares `ACPI\PNP0C14` (Microsoft's ACPI WMI
-//!   mapper, `mofcomp`-ed from the DSDT's `_WDG`), and Windows' own `WmiAcpi`/`ACPI`
-//!   stack publishes it into `root\WMI`. A machine with all three MSI services
-//!   removed still answers `Get_WMI`; a machine with no `PNP0C14` device answers
-//!   nothing no matter how many services are installed.
+//! * The **WMI provider is not in any of those services**. Firmware implements
+//!   the methods; Windows' `WmiAcpi` publishes the classes into `root\WMI` using
+//!   the schema, which MSI can supply separately in `msiapcfg.dll`. The presence
+//!   of an `ACPI\PNP0C14` device does not establish that the MSI schema is installed.
 //!
 //! So: **we are not bundling MSI's services, we never install them, and we do not
 //! require them.** Requiring them would make this app depend on the very stack it
 //! replaces. What the app really needs is (a) `Winmgmt` reachable, (b) an ACPI WMI
 //! device in the firmware, (c) an elevated token, and (d) a supported OS — and
-//! those four are exactly what [`check`] probes.
+//! those four are exactly what [`check`] probes. See [`crate::schema`] for the
+//! separate check and opt-in setup of the MSI class descriptions.
 //!
 //! # `Winmgmt` is trigger-started — "stopped" is not fatal by itself
 //!

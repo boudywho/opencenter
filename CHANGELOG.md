@@ -2,6 +2,14 @@
 
 All notable changes to OpenCenter. Versioning follows [SemVer](https://semver.org/).
 
+## 1.2.0 — Unreleased
+
+* Support offline provisioning of the audited MSI WMI schema without installing
+  MSI Center or its services. Diagnostics distinguish missing classes from empty
+  classes and include the firmware identity and WMI schema status.
+* Add independent Windows 11 power modes for AC and battery. CPU load and the
+  Windows battery readout remain available when MSI hardware is unavailable.
+
 ## 1.1.3 — 2026-12-03
 
 ### Changed

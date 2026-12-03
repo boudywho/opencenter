@@ -42,6 +42,20 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         "autostart" => return autostart_cmd(&argv),
+        "windows-power" if demo => return Err("windows-power changes Windows settings and does not support --demo".into()),
+        "windows-power" => return windows_power_cmd(&argv, mode),
+        "msi-schema" if demo => return Err("msi-schema does not support --demo".into()),
+        "msi-schema" => {
+            let result = match argv.as_slice() {
+                [] => msi_hw::schema::status(),
+                [command, path] if command == "install" => {
+                    msi_hw::schema::install(std::path::Path::new(path), mode)
+                }
+                _ => return Err("msi-schema [install <msiapcfg.dll> [--apply]]".into()),
+            };
+            println!("{}", result.map_err(|error| error.to_string())?);
+            return Ok(ExitCode::SUCCESS);
+        }
         "status" | "st" | "probe" | "model" | "profile" | "fan" | "gpu" | "power" | "battery" | "keyboard" => {}
         other => return Err(format!("unknown command '{other}' (try `opencenter-cli help`)")),
     }
@@ -105,6 +119,42 @@ pub fn run(args: &[String], mode: Mode) -> Result<ExitCode, String> {
         "keyboard" => keyboard_cmd(&mut hw, &argv),
         _ => unreachable!("hardware command already validated"),
     }
+}
+
+fn windows_power_cmd(argv: &[String], mode: Mode) -> Result<ExitCode, String> {
+    use msi_hw::windows_power::{self, PowerMode, Supply};
+
+    match argv {
+        [] => {
+            let mut available = false;
+            for supply in [Supply::Ac, Supply::Battery] {
+                match windows_power::current(supply) {
+                    Ok(current) => {
+                        println!("{}: {}", supply.label(), current.label());
+                        available = true;
+                    }
+                    Err(error) => eprintln!("{}: {error}", supply.label()),
+                }
+            }
+            if !available {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        [source, selected] => {
+            let supply = match source.as_str() {
+                "ac" => Supply::Ac,
+                "battery" => Supply::Battery,
+                _ => return Err("Expected power source: ac or battery".into()),
+            };
+            let requested = PowerMode::parse(selected)
+                .ok_or("Expected mode: efficiency, balanced, or performance")?;
+            windows_power::set(supply, requested, mode).map_err(|error| error.to_string())?;
+            let action = if mode.is_apply() { "Verified" } else { "Dry run: would select" };
+            println!("{action}: {} — {}", supply.label(), requested.label());
+        }
+        _ => return Err("windows-power [ac|battery efficiency|balanced|performance] [--apply]".into()),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn probe(hw: &mut Hw, argv: &[String]) {
@@ -625,6 +675,9 @@ commands:
   fan show                     read fan blocks
   power --pl1 N --pl2 N        power limits (safe ordering, needs both)
         [--pl-max N] [--dynamic-boost N] [--thermal N]
+  windows-power              read Windows 11 power modes without MSI WMI
+  windows-power ac|battery efficiency|balanced|performance [--apply]
+  msi-schema [install <msiapcfg.dll> [--apply]]  inspect or register MSI's WMI schema
   gpu [--discrete [--confirm-gpu-switch]]   GPU / display-path state; legacy request
   autostart <on|off|status>    manage the GUI's Windows logon task
   battery [--limit N] [--disable]
@@ -758,6 +811,19 @@ pub(crate) fn json_status(s: &telemetry::Snapshot) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_setup_commands_never_route_demo_to_real_system_changes() {
+        use super::*;
+
+        for args in [
+            ["windows-power", "ac", "performance", "--demo"],
+            ["msi-schema", "install", "msiapcfg.dll", "--demo"],
+        ] {
+            let args = args.map(str::to_owned);
+            assert!(run(&args, Mode::Apply).unwrap_err().contains("--demo"));
+        }
+    }
+
     #[test]
     fn invalid_watch_and_unverified_writes_are_errors() {
         use super::*;

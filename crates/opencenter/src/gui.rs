@@ -273,6 +273,10 @@ impl App {
     }
 
     fn refresh(&mut self, now: f64) {
+        // Windows provides CPU load even when the laptop has no MSI WMI interface.
+        let load = cpu::sample().and_then(|current| {
+            self.cpu_prev.replace(current).map(|previous| cpu::SysTimes::load_percent(previous, current))
+        });
         let hint = self
             .settings
             .fan_count_override
@@ -303,18 +307,6 @@ impl App {
                     }
                 }
 
-                let load = match (self.cpu_prev, cpu::sample()) {
-                    (Some(a), Some(b)) => {
-                        self.cpu_prev = Some(b);
-                        Some(cpu::SysTimes::load_percent(a, b))
-                    }
-                    (None, Some(b)) => {
-                        self.cpu_prev = Some(b);
-                        None
-                    }
-                    _ => None,
-                };
-
                 if now > 0.0 {
                     self.history.push(Sample {
                         t: now,
@@ -329,6 +321,9 @@ impl App {
                 self.sample_error = None;
             }
             Err(e) => {
+                if now > 0.0 {
+                    self.history.push(Sample { t: now, cpu_c: None, gpu_c: None, fans: Vec::new(), cpu_load: load });
+                }
                 self.sample_error = Some(e.to_string());
                 self.allow_writes = false;
                 self.confirm_gpu = false;
@@ -392,6 +387,13 @@ impl App {
             if self.elevation.elevated { "" } else { " (ACPI WMI calls will fail)" }
         ));
         text.push_str(&format!("model     : {}\n", self.model.product_name));
+        let (bios_version, board) = capability::read_firmware_identity();
+        if !bios_version.is_empty() {
+            text.push_str(&format!("BIOS      : {bios_version}\n"));
+        }
+        if !board.is_empty() {
+            text.push_str(&format!("baseboard : {board}\n"));
+        }
         text.push_str(&format!(
             "fans      : {}\n\n",
             self.fan_count_label(),
@@ -399,6 +401,10 @@ impl App {
 
         text.push_str(&msi_hw::prereq::render_text(&msi_hw::prereq::check()));
         text.push_str("This checks Windows prerequisites. The inventory below checks MSI hardware support.\n");
+        match msi_hw::schema::status() {
+            Ok(status) => text.push_str(&format!("MSI schema: {status}\n")),
+            Err(error) => text.push_str(&format!("MSI schema: {error}\n")),
+        }
         text.push_str("\nconnection attempts\n-------------------\n");
         for a in &self.attempts {
             text.push_str(&format!("- {a}\n"));
@@ -656,12 +662,12 @@ impl eframe::App for App {
             match self.tab {
                 Tab::Monitor => self.tab_monitor(ui),
                 Tab::Settings => self.tab_settings(ui),
+                Tab::Power => self.tab_power(ui),
+                Tab::Battery => self.tab_battery(ui),
                 tab => {
                     ui.add_enabled_ui(self.kind.is_hardware() && self.sample_error.is_none(), |ui| {
                         match tab {
                             Tab::Cooling => self.tab_cooling(ui),
-                            Tab::Power => self.tab_power(ui),
-                            Tab::Battery => self.tab_battery(ui),
                             Tab::Input => self.tab_input(ui),
                             Tab::Gpu => self.tab_gpu(ui),
                             _ => unreachable!(),
@@ -752,15 +758,15 @@ impl eframe::App for App {
 
 impl App {
     fn tab_monitor(&mut self, ui: &mut egui::Ui) {
-        let (cpu_c, gpu_c, load, prof) = match &self.status {
+        let (cpu_c, gpu_c, prof) = match &self.status {
             Some(s) => (
                 s.temps.cpu_c,
                 s.temps.gpu_c,
-                self.history.latest().and_then(|x| x.cpu_load),
                 s.shift.profile.filter(|_| s.has_reading("profile")).map(|p| p.name().to_string()),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None),
         };
+        let load = self.history.latest().and_then(|sample| sample.cpu_load);
         let fans: Vec<Option<u32>> = self
             .status
             .as_ref()
@@ -837,7 +843,7 @@ impl App {
 
             ui.label(RichText::new("Temperature").strong());
             let mut series = Vec::new();
-            if !self.history.is_empty() {
+            if !self.history.is_empty() && self.status.is_some() && self.sample_error.is_none() {
                 series.push(Series {
                     label: "CPU",
                     colour: Color32::from_rgb(230, 120, 90),
@@ -855,7 +861,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("Fan speed").strong());
             let mut fseries = Vec::new();
-            if !self.history.is_empty() {
+            if !self.history.is_empty() && self.status.is_some() && self.sample_error.is_none() {
                 let names = ["CPU", "GPU", "fan 3", "fan 4"];
                 let colours = [
                     Color32::from_rgb(230, 190, 90),
@@ -1098,6 +1104,11 @@ impl App {
 
     fn tab_power(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.windows_power(ui);
+            if !self.kind.is_hardware() || self.sample_error.is_some() {
+                ui.label("MSI Shift profiles and hardware power limits require a working MSI hardware interface.");
+                return;
+            }
             let current = self.status.as_ref().and_then(|s| s.shift.profile);
             section(ui, "Performance profile", |ui| {
                 if !self.has_reading("profile") {
@@ -1199,10 +1210,39 @@ impl App {
         });
     }
 
+    fn windows_power(&mut self, ui: &mut egui::Ui) {
+        use msi_hw::windows_power::{self, PowerMode, Supply};
+
+        section(ui, "Windows power mode", |ui| {
+            ui.small("Select a mode to apply it for that power source. This changes Windows policy only.");
+            for supply in [Supply::Ac, Supply::Battery] {
+                match windows_power::current(supply) {
+                    Ok(current) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(supply.label());
+                            for choice in PowerMode::ALL {
+                                if ui.selectable_label(current == choice, choice.label()).clicked() && current != choice {
+                                    match windows_power::set(supply, choice, Mode::Apply) {
+                                        Ok(()) => {
+                                            self.error = None;
+                                            self.notify(format!("{}: {}", supply.label(), choice.label()));
+                                        }
+                                        Err(error) => self.error = Some(error.to_string()),
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => { ui.small(format!("{}: {error}", supply.label())); }
+                }
+            }
+        });
+    }
+
     fn tab_battery(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Charge ceiling", |ui| {
-                if !self.has_reading("charge ceiling") {
+                if self.sample_error.is_some() || !self.has_reading("charge ceiling") {
                     ui.label("Unavailable on this hardware connection.");
                     return;
                 }

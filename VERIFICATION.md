@@ -1,4 +1,4 @@
-# OpenCenter 1.1.3 verification
+# OpenCenter verification
 
 ## Build-host checks
 
@@ -12,8 +12,7 @@ bash scripts/build-installer.sh
 sha256sum -c SHA256SUMS.txt
 ```
 
-The full workspace run passed **175 tests** on the Linux build host. The
-protocol tests exercise representative WMI replies, write ordering and
+The protocol tests exercise representative WMI replies, write ordering and
 bounds, fan and temperature decoding, unavailable readings, and the dry-run
 gate against simulated hardware. Cross-checking compiles the Windows paths,
 including GUI, Task Scheduler, WMI and COM; it does not execute them.
@@ -30,7 +29,7 @@ Check that the files inside the installer match the loose executables:
 ```sh
 set -o pipefail
 for exe in opencenter.exe opencenter-cli.exe; do
-  7z x -so dist/OpenCenter-1.1.3-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
+  7z x -so dist/OpenCenter-1.2.0-setup.exe "$exe" | cmp - "dist/$exe" || exit 1
 done
 ```
 
@@ -47,6 +46,10 @@ done
   legacy property model. Compare read-only temperatures and RPM first. Exercise
   each supported setting and its read-back on the intended model before making
   compatibility claims. GPU switching requires a separate device-matrix test.
+- **Schema and Windows power modes:** on a clean MSI laptop, validate offline
+  provisioning, reboot, and check that MSI WMI instances answer. Confirm the
+  Windows power controls in the Power tab work independently on Windows 11 and
+  show an unavailable state if their API is absent on Windows 10.
 
 The local installer is unsigned. The SHA-256 file records the local build's
 bytes; it does not provide an Authenticode signature or publisher identity.

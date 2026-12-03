@@ -23,7 +23,7 @@ to a decompiled call site — see [`docs/re/REVERSE_ENGINEERING_SPEC.md`](docs/r
 
 ## Install
 
-Run the [OpenCenter 1.1.3 installer](https://github.com/boudywho/opencenter/releases/tag/v1.1.3)
+Run the [OpenCenter installer](https://github.com/boudywho/opencenter/releases)
 on an Intel or AMD PC with **x64 Windows 10 or 11**.
 Setup works offline and installs both executables in `%ProgramFiles%\OpenCenter`.
 It requires no Rust toolchain, MSI Center/SDK, .NET, VC++ Redistributable, or WebView2.
@@ -37,9 +37,10 @@ and records it in `%LOCALAPPDATA%\OpenCenter\logs\opencenter.log`.
   administrator account that enables it. A normal upgrade preserves the existing task.
 * For unattended setup use `/S`. Close the GUI and CLI before upgrade or uninstall.
   Uninstall preserves settings and user-supplied files such as `Fan.txt`.
-* Windows supplies WMI; after a namespace connection failure, OpenCenter can start the
-  existing Windows Management Instrumentation service and retry. Firmware that lacks
-  compatible MSI WMI classes cannot be made compatible by installing a runtime.
+* Windows supplies WMI. Some MSI laptops also need the vendor's WMI **schema**
+  registered before Windows exposes their firmware methods. OpenCenter can provision
+  just that component from an audited, user-supplied DLL. See
+  [MSI schema setup](installer/README.md#msi-wmi-schema-on-clean-windows).
 
 ---
 
@@ -76,8 +77,9 @@ inventory of every `MSI_*` class in `root\WMI` with its instance count. Typical 
 
 A running WMI service and a `PNP0C14` device only confirm that the Windows ACPI
 WMI mapper is present. If `root\WMI` opens but Windows reports `MSI_ACPI` and
-`MSI_AP` as missing or invalid classes, OpenCenter cannot use either supported
-hardware interface on that firmware setup.
+`MSI_AP` as missing or invalid classes, check **MSI schema** in Diagnostics.
+If the schema is configured and neither hardware probe works, the firmware
+interface remains unverified. Restarting WMI alone does not install the schema.
 
 No MSI service is required. The WMI classes come from the firmware (ACPI `PNP0C14`),
 not from MSI's services; MSI's services are only a broker so *their* UI can run
@@ -205,7 +207,7 @@ rustup target add x86_64-pc-windows-gnu
 bash scripts/build-installer.sh
 ```
 
-Output: `dist/OpenCenter-1.1.3-setup.exe` plus the two standalone executables.
+Output: `dist/OpenCenter-1.2.0-setup.exe` plus the two standalone executables.
 
 Optional data files, read from next to the executable if present:
 
@@ -230,6 +232,9 @@ opencenter-cli fan curve 1 30,40,50,60,80,95
 opencenter-cli fan auto
 opencenter-cli power --pl1 60 --pl2 90
 opencenter-cli power --dynamic-boost 25 --thermal 87
+opencenter-cli windows-power
+opencenter-cli windows-power ac performance --apply
+opencenter-cli msi-schema
 opencenter-cli battery --limit 80
 opencenter-cli keyboard --level 100
 opencenter-cli gpu

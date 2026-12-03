@@ -34,6 +34,23 @@ impl Model {
 /// `SystemProductName` from the BIOS registry key, or an empty string.
 #[allow(unsafe_code)]
 pub fn read_product_name() -> String {
+    read_bios_value("SystemProductName")
+}
+
+/// BIOS revision and baseboard model reported by Windows, with no serial numbers.
+pub fn read_firmware_identity() -> (String, String) {
+    (read_bios_value("BIOSVersion"), read_bios_value("BaseBoardProduct"))
+}
+
+#[cfg(windows)]
+pub(crate) fn is_msi_system() -> bool {
+    let manufacturer = read_bios_value("SystemManufacturer");
+    let manufacturer = manufacturer.trim().to_ascii_lowercase();
+    manufacturer == "msi" || manufacturer.starts_with("micro-star international")
+}
+
+#[allow(unsafe_code)]
+fn read_bios_value(value: &str) -> String {
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
@@ -42,14 +59,13 @@ pub fn read_product_name() -> String {
         };
 
         const SUBKEY: &str = "HARDWARE\\DESCRIPTION\\System\\BIOS";
-        const VALUE: &str = "SystemProductName";
 
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(core::iter::once(0)).collect()
         }
 
         let subkey = wide(SUBKEY);
-        let value_name = wide(VALUE);
+        let value_name = wide(value);
         let mut key = HKEY::default();
         // SAFETY: all pointers reference live, NUL-terminated UTF-16 buffers and a
         // correctly sized output buffer; the key is closed on every path.
@@ -86,6 +102,7 @@ pub fn read_product_name() -> String {
     }
     #[cfg(not(windows))]
     {
+        let _ = value;
         String::new()
     }
 }

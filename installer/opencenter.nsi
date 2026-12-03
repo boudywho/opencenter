@@ -14,7 +14,7 @@
 Unicode true
 
 !define PRODUCT_NAME      "OpenCenter"
-!define PRODUCT_VERSION   "1.1.3"
+!define PRODUCT_VERSION   "1.2.0"
 !define PRODUCT_PUBLISHER "boudywho"
 !define PRODUCT_EXE       "opencenter.exe"
 !define PRODUCT_COPYRIGHT "Copyright (C) 2026 boudywho"
@@ -42,7 +42,7 @@ ShowUninstDetails show
 ;------------------------------------------------------------------------------
 ; Version resource (installer and uninstaller)
 ;------------------------------------------------------------------------------
-VIProductVersion "1.1.3.0"
+VIProductVersion "1.2.0.0"
 VIAddVersionKey /LANG=1033 "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Setup - offline MSI hardware controls"
@@ -188,6 +188,25 @@ Section "!${PRODUCT_NAME} (required)" SecCore
     MessageBox MB_OK|MB_ICONSTOP "Windows could not register OpenCenter in Apps & features." /SD IDOK
     SetErrorLevel 1
     Abort
+  ${EndIf}
+SectionEnd
+
+; Optional explicit offline provisioning. The Rust CLI validates the exact bytes
+; before registration and leaves any existing third-party schema alone.
+Section -Schema
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/SCHEMA=" $1
+  ${IfNot} ${Errors}
+    DetailPrint "Checking the supplied MSI WMI schema..."
+    nsExec::ExecToLog '"$INSTDIR\${CLI_EXE}" msi-schema install --apply "$1"'
+    Pop $0
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "OpenCenter was installed, but Windows could not register the supplied MSI WMI schema. See setup details, or run the msi-schema command in an administrator terminal." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONINFORMATION "The MSI WMI schema is configured. Restart Windows before checking for fan and performance controls." /SD IDOK
   ${EndIf}
 SectionEnd
 

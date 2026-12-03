@@ -86,7 +86,7 @@ call is already analysed from `API_NB_Base Module.dll` (`UserScenario.cs`).
 ### Runtime component boundary
 
 ```
-UI shell            DCv2.exe (WPF, .NET 8)  +  UC_*.dll  (25 module plugins)
+UI shell            DCv2.exe (WPF, .NET Framework 4.8 per the shipped config) + UC_*.dll
                      └─ UC_User Scenario.dll     profiles, fan-curve UI, cooler boost
                      └─ UC_NB_Base Module.dll    "Base Module" host UI + scenario model
                      └─ UC_NB_Monitor.dll        monitor dashboard
